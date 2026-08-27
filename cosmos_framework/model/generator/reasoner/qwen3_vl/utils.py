@@ -366,7 +366,15 @@ def get_rope_index(
         for i, sample_input_ids in enumerate(total_input_ids):
             sample_input_ids = sample_input_ids[attention_mask[i] == 1]  # [N_unmasked]
             vision_start_indices = torch.argwhere(sample_input_ids == vision_start_token_id).squeeze(1)  # [N_media]
-            vision_tokens = sample_input_ids[vision_start_indices + 1]  # [N_media]
+            # Generator sequence packing appends a standalone
+            # ``<|vision_start|>`` as its beginning-of-vision boundary.  It has
+            # no following image/video placeholder and must be treated as a
+            # normal text-position token by the reasoner's multimodal RoPE.
+            # Index only paired starts; indexing every ``start + 1`` makes the
+            # trailing boundary trigger a CUDA device-side assertion.
+            following_indices = vision_start_indices + 1
+            following_indices = following_indices[following_indices < sample_input_ids.numel()]
+            vision_tokens = sample_input_ids[following_indices]
             image_nums = (vision_tokens == image_token_id).sum()
             video_nums = (vision_tokens == video_token_id).sum()
             input_tokens = sample_input_ids.tolist()

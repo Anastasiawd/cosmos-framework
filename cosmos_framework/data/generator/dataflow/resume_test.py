@@ -56,3 +56,19 @@ def test_resume_continues_without_dup_or_skip():
     it2 = iter(loader2)  # one iterator: env-var fast-forward happens once, then continues
     resumed = [next(it2)["id"].item() for _ in range(3)]
     assert resumed == [5, 6, 7]
+
+
+def test_callback_accepts_packing_loader_metadata_lists():
+    cb = CosmosDataLoaderStateCallback()
+    cb._update_state_from_batch(
+        {
+            "sample_worker_id": [torch.tensor([0]), torch.tensor([1])],
+            "sample_epoch": [torch.tensor([2]), torch.tensor([2])],
+            "sample_index": [torch.tensor([7]), torch.tensor([8])],
+        }
+    )
+
+    assert cb.state_dict() == {
+        0: {"epoch": 2, "index": 7},
+        1: {"epoch": 2, "index": 8},
+    }

@@ -12,30 +12,32 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
+import attrs
 import numpy as np
 import torch
 import torch.distributed as dist
 from einops import rearrange
+from omegaconf import DictConfig, OmegaConf
 from torch.distributed._composable.fsdp import FSDPModule
 from torch.distributed.device_mesh import DeviceMesh
 from torch.nn.modules.module import _IncompatibleKeys
 
-from cosmos_framework.utils.flags import DEVICE, TRAINING, Device
-from cosmos_framework.utils.lazy_config import LazyDict
-from cosmos_framework.utils.lazy_config import instantiate as lazy_instantiate
-from cosmos_framework.utils.lazy_config.registry import locate
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import log, misc
-from cosmos_framework.utils.count_params import count_params
-from cosmos_framework.utils.timer import Timer
-from cosmos_framework.model.generator.algorithm.loss.flow_matching import compute_flow_matching_loss
-from cosmos_framework.model.generator.algorithm.loss.load_balancing import compute_load_balancing_loss
 from cosmos_framework.configs.base.defaults.model_config import OmniMoTModelConfig
 from cosmos_framework.data.generator.action.utils.action_processing import (
     ActionProcessor,
     get_action_processing_records,
 )
+from cosmos_framework.data.generator.sequence_packing import (
+    PackedSequence,
+    SequencePlan,
+    build_sequence_plans_from_data_batch,
+    pack_input_sequence,
+)
+from cosmos_framework.data.generator.sequence_packing.modality import add_special_tokens
 from cosmos_framework.data.generator.utils import IMAGE_RES_SIZE_INFO, VIDEO_RES_SIZE_INFO
+from cosmos_framework.model._base import ImaginaireModel
+from cosmos_framework.model.generator.algorithm.loss.flow_matching import compute_flow_matching_loss
+from cosmos_framework.model.generator.algorithm.loss.load_balancing import compute_load_balancing_loss
 from cosmos_framework.model.generator.diffusion.rectified_flow import RectifiedFlow
 from cosmos_framework.model.generator.diffusion.samplers.edm import EDMSampler
 from cosmos_framework.model.generator.diffusion.samplers.fixed_step import FixedStepSampler
@@ -54,7 +56,15 @@ from cosmos_framework.model.generator.mot.inference_text_kv_memory import (
 )
 from cosmos_framework.model.generator.mot.modeling_utils import has_noisy_tokens
 from cosmos_framework.model.generator.mot.parallelize_vfm_network import parallelize_vfm_network
+from cosmos_framework.model.generator.navigation import (
+    normalize_trajectory,
+    per_sample_cfm_ranking_accuracy,
+    per_sample_cfm_ranking_loss,
+    smooth_l1_trajectory_loss,
+)
 from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import tokenize_caption
+from cosmos_framework.model.generator.tokenizers.interface import VideoTokenizerInterface
+from cosmos_framework.model.generator.upsampler.prompts import build_messages, clean_response
 from cosmos_framework.model.generator.utils.data_and_condition import (
     GenerationDataClean,
     GenerationDataNoised,
@@ -75,20 +85,43 @@ from cosmos_framework.model.generator.utils.moe_utils import (
 from cosmos_framework.model.generator.utils.safetensors_loader import (
     load_language_model as load_language_model_safetensors,
 )
-from cosmos_framework.data.generator.sequence_packing import (
-    PackedSequence,
-    SequencePlan,
-    build_sequence_plans_from_data_batch,
-    pack_input_sequence,
-)
-from cosmos_framework.data.generator.sequence_packing.modality import add_special_tokens
-from cosmos_framework.model.generator.tokenizers.interface import VideoTokenizerInterface
-from cosmos_framework.model.generator.upsampler.prompts import build_messages, clean_response
+from cosmos_framework.utils import log, misc
+from cosmos_framework.utils.count_params import count_params
+from cosmos_framework.utils.flags import DEVICE, TRAINING, Device
 from cosmos_framework.utils.generator.data_utils import get_vision_data_resolution, read_positive_int_metadata
 from cosmos_framework.utils.generator.dtensor_helper import DTensorFastEmaModelUpdater
 from cosmos_framework.utils.generator.model_weights_stats import WeightTrainingStat
 from cosmos_framework.utils.generator.parallelism import ParallelDims
 from cosmos_framework.utils.generator.quantization import swap_modelopt_fp8_linears_on_meta
+from cosmos_framework.utils.lazy_config import LazyDict
+from cosmos_framework.utils.lazy_config import instantiate as lazy_instantiate
+from cosmos_framework.utils.lazy_config.registry import locate
+from cosmos_framework.utils.timer import Timer
+
+
+def _config_to_dict(config: Any) -> dict[str, Any]:
+    """Convert a config node to a plain dict, regardless of its source type.
+
+    Training instantiates ``OmniMoTModel`` with attrs ``OmniMoTModelConfig``
+    instances (``_recursive_=False``), while the inference / checkpoint-conversion
+    path structures the config into an OmegaConf ``DictConfig`` before
+    ``hydra.utils.instantiate``. Both must produce the same plain dict so that
+    ``Cosmos3VFMNetworkConfig.navigation_config`` (typed ``dict | None``) can be
+    consumed uniformly.
+    """
+    if isinstance(config, DictConfig):
+        result = OmegaConf.to_container(config, resolve=True)
+    elif attrs.has(type(config)):
+        result = attrs.asdict(config)
+    elif isinstance(config, dict):
+        result = config
+    else:
+        raise TypeError(f"Unsupported config type: {type(config)}")
+
+    if not isinstance(result, dict):
+        raise TypeError(f"Expected dict config, got: {type(result)}")
+
+    return result
 
 
 class OmniMoTModel(ImaginaireModel):
@@ -212,7 +245,6 @@ class OmniMoTModel(ImaginaireModel):
         else:
             self.tokenizer_sound_gen = None
 
-
     def build_net(self, dtype: torch.dtype, *, lora_enabled: bool | None = None) -> torch.nn.Module:
         # Build model network and parallelize it.
         lora_enabled = self.config.lora_enabled if lora_enabled is None else lora_enabled
@@ -275,6 +307,7 @@ class OmniMoTModel(ImaginaireModel):
                 sound_dim=self.config.sound_dim,
                 sound_latent_fps=self.config.sound_latent_fps,
                 enable_input_bias=self.config.enable_input_bias,
+                navigation_config=_config_to_dict(self.config.navigation),
             )
             network_config._attn_implementation_internal = "eager"
             net = Cosmos3VFMNetwork(
@@ -1245,6 +1278,7 @@ class OmniMoTModel(ImaginaireModel):
         out_net = self.denoise(
             data_batch_packed=packed_sequence,
             memory=memory,
+            navigation_inputs=self._get_navigation_inputs(data_batch) if self.config.navigation.enabled else None,
         )
 
         loss, losses_dict = self._compute_losses(
@@ -1256,6 +1290,96 @@ class OmniMoTModel(ImaginaireModel):
             timesteps_action=timesteps_action,
             timesteps_sound=timesteps_sound,
         )
+
+        if self.config.navigation.enabled:
+            if not rf_cfg.normalize_loss_by_active:
+                raise ValueError(
+                    "Navigation training requires normalize_loss_by_active=True so clean I_t is excluded "
+                    "from the future-only CFM denominator."
+                )
+            assert packed_sequence.vision is not None
+            for condition_mask in packed_sequence.vision.condition_mask:
+                expected = torch.zeros_like(condition_mask)
+                expected[0] = 1
+                if condition_mask.shape[0] != 9 or not torch.equal(condition_mask, expected):
+                    raise ValueError(
+                        "VLN CFM requires exactly nine VAE latents with latent 0 clean and latents 1..8 noisy; "
+                        f"got mask shape {tuple(condition_mask.shape)} and values "
+                        f"{condition_mask.flatten().tolist()}."
+                    )
+
+            trajectory_prediction = out_net["navigation_trajectory_normalized"]
+            trajectory_target = self._get_navigation_batch_tensor(data_batch, "trajectory").to(
+                device=trajectory_prediction.device,
+                dtype=trajectory_prediction.dtype,
+            )
+            trajectory_target = trajectory_target.reshape(
+                trajectory_prediction.shape[0], self.config.navigation.num_trajectory_tokens, -1
+            )
+            trajectory_mean = trajectory_prediction.new_tensor(self.config.navigation.trajectory_mean)
+            trajectory_std = trajectory_prediction.new_tensor(self.config.navigation.trajectory_std)
+            trajectory_target_normalized = normalize_trajectory(
+                trajectory_target,
+                trajectory_mean,
+                trajectory_std,
+            )
+            trajectory_loss = smooth_l1_trajectory_loss(
+                trajectory_prediction,
+                trajectory_target_normalized,
+            )
+
+            negative_text_indexes = self._load_navigation_negative_text(data_batch)
+            negative_packed_sequence = self._pack_input_sequence(
+                sequence_plans,
+                negative_text_indexes,
+                gen_data_clean,
+                timesteps_vision.cpu(),
+                skip_text_tokens=memory_info["skip_text"],
+                initial_mrope_temporal_offset=memory_info["initial_temporal_offset"],
+            )
+            self._replace_clean_with_noised(negative_packed_sequence, gen_data_noised)
+            negative_packed_sequence.to_cuda()
+            negative_memory = self.build_memory_state(negative_packed_sequence, memory_info)
+            negative_out = self.denoise(
+                data_batch_packed=negative_packed_sequence,
+                memory=negative_memory,
+                navigation_inputs=self._get_navigation_inputs(data_batch),
+            )
+            rectified_flow_vision = (
+                self.rectified_flow_image if gen_data_clean.is_image_batch else self.rectified_flow_video
+            )
+            _, negative_cfm_per_sample = self._compute_flow_matching_loss(
+                pred=negative_out["preds_vision"],
+                target=gen_data_noised.vt_target_vision,
+                condition_mask=negative_packed_sequence.vision.condition_mask,
+                timesteps=timesteps_vision,
+                has_valid_tokens=has_noisy_tokens(negative_packed_sequence.vision),
+                rectified_flow=rectified_flow_vision,
+                normalize_by_active=True,
+            )
+            positive_cfm_per_sample = losses_dict["flow_matching_loss_vision_per_instance"]
+            ranking_loss = per_sample_cfm_ranking_loss(
+                positive_cfm_per_sample,
+                negative_cfm_per_sample,
+                margin=self.config.navigation.ranking_margin,
+            )
+            ranking_accuracy = per_sample_cfm_ranking_accuracy(
+                positive_cfm_per_sample,
+                negative_cfm_per_sample,
+                margin=self.config.navigation.ranking_margin,
+            )
+            loss = (
+                loss
+                + self.config.navigation.trajectory_loss_weight * trajectory_loss
+                + self.config.navigation.ranking_loss_weight * ranking_loss
+            )
+            losses_dict.update(
+                trajectory_loss=trajectory_loss,
+                cfm_ranking_loss=ranking_loss,
+                cfm_ranking_accuracy=ranking_accuracy,
+                negative_flow_matching_loss_vision=negative_cfm_per_sample.mean(),
+                negative_flow_matching_loss_vision_per_instance=negative_cfm_per_sample,
+            )
 
         _vision_tokens = len(packed_sequence.vision.sequence_indexes) if packed_sequence.vision else 0
         _action_tokens = len(packed_sequence.action.sequence_indexes) if packed_sequence.action else 0
@@ -1280,6 +1404,10 @@ class OmniMoTModel(ImaginaireModel):
             "vae_pixel_shapes": vae_pixel_shapes,
             **losses_dict,
         }
+        if self.config.navigation.enabled:
+            output_batch["trajectory_prediction"] = out_net["navigation_trajectory_decoded"].detach()
+            output_batch["trajectory_target"] = trajectory_target.detach()
+            output_batch["trajectory_embeddings"] = out_net["navigation_trajectory_embeddings"].detach()
         if sigmas_action is not None:
             output_batch["sigma_action"] = sigmas_action  # [n_action, 1] — dense over action-bearing samples
         if getattr(rf_cfg, "independent_sound_schedule", False) and sigmas_sound is not None:
@@ -1597,6 +1725,61 @@ class OmniMoTModel(ImaginaireModel):
             input_text_tokens = [tokens.squeeze(0).tolist() for tokens in input_text_tokens]
 
         return input_text_tokens
+
+    @staticmethod
+    def _get_navigation_batch_tensor(data_batch: dict[str, Any], key: str) -> torch.Tensor:
+        """Normalize packer's per-sample tensor lists into one batched tensor."""
+
+        value: Any = data_batch[key]
+        while isinstance(value, (list, tuple)) and len(value) == 1:
+            value = value[0]
+        if isinstance(value, torch.Tensor):
+            return value
+        if isinstance(value, (list, tuple)) and value:
+            tensors: list[torch.Tensor] = []
+            for item in value:
+                while isinstance(item, (list, tuple)) and len(item) == 1:
+                    item = item[0]
+                if not isinstance(item, torch.Tensor):
+                    raise TypeError(f"Navigation batch key {key!r} contains {type(item).__name__}, expected tensors.")
+                tensors.append(item)
+            try:
+                return torch.cat(tensors, dim=0)
+            except RuntimeError as error:
+                shapes = [tuple(tensor.shape) for tensor in tensors]
+                raise ValueError(f"Navigation batch key {key!r} cannot concatenate shapes {shapes}.") from error
+        raise TypeError(f"Navigation batch key {key!r} must resolve to tensors, got {type(value).__name__}.")
+
+    def _get_navigation_inputs(self, data_batch: dict[str, Any]) -> dict[str, object]:
+        """Extract the shared RGB-history tensors used by both prompt branches."""
+
+        required = {
+            "navigation_pixel_values_videos": "pixel_values_videos",
+            "navigation_video_grid_thw": "video_grid_thw",
+            "trajectory_plan_times": "plan_times",
+        }
+        missing = [source for source in required if source not in data_batch]
+        if missing:
+            raise ValueError(f"Navigation batch is missing required keys: {missing}.")
+        return {target: self._get_navigation_batch_tensor(data_batch, source) for source, target in required.items()}
+
+    @staticmethod
+    def _load_navigation_negative_text(data_batch: dict[str, Any]) -> list[list[int]]:
+        """Normalize the shuffled-prompt tokens to the sequence packer's ragged form."""
+
+        value: Any = data_batch.get("negative_text_token_ids")
+        if value is None:
+            raise ValueError("Navigation ranking requires negative_text_token_ids in every sample.")
+        while isinstance(value, (list, tuple)) and len(value) == 1:
+            value = value[0]
+        if isinstance(value, torch.Tensor):
+            if value.ndim == 1:
+                return [value.tolist()]
+            if value.ndim == 2:
+                return [row.tolist() for row in value]
+        if isinstance(value, (list, tuple)) and value and all(isinstance(item, torch.Tensor) for item in value):
+            return [item.reshape(-1).tolist() for item in value]
+        raise TypeError(f"Unsupported negative_text_token_ids container: {type(value).__name__}.")
 
     def _get_train_noise_level_vision(
         self,
@@ -2009,6 +2192,15 @@ class OmniMoTModel(ImaginaireModel):
         :meth:`tokenize_text`) so there is a single source of truth for
         how raw captions become token ids.
         """
+        if self.config.navigation.enabled:
+            if has_negative_prompt:
+                raise ValueError("Navigation video sampling supports guidance=1 only, not a negative CFG prompt.")
+            # The navigation dataset has already packed the five-frame Edge
+            # multimodal prompt and appended four trajectory-query slots.
+            # Retokenizing ai_caption here would discard both.
+            cond_tokens = self._load_and_tokenize_text_data(data_batch, iteration=0)
+            return cond_tokens, cond_tokens
+
         use_system_prompt = self.vlm_config.use_system_prompt
         system_prompt: str | None = data_batch.get("system_prompt")
 
@@ -2405,6 +2597,7 @@ class OmniMoTModel(ImaginaireModel):
         packed_sequence_template: PackedSequence | None = None,
         memory: MemoryState | None = None,
         has_noisy_actions: bool,
+        navigation_inputs: dict[str, object] | None = None,
     ) -> list[torch.Tensor]:
         """
         Compute velocity prediction for a single sampling step.
@@ -2555,6 +2748,7 @@ class OmniMoTModel(ImaginaireModel):
             net=net,
             data_batch_packed=packed_sequence,
             memory=memory,
+            navigation_inputs=navigation_inputs,
         )
 
         # --- Apply velocity masks ---
@@ -2904,6 +3098,9 @@ class OmniMoTModel(ImaginaireModel):
             upsample_presence_penalty=upsample_presence_penalty,
             upsample_seed=upsample_seed,
         )
+        if self.config.navigation.enabled and guidance != 1.0:
+            raise ValueError("Navigation video sampling must use guidance=1; shuffled prompts are training-only.")
+        navigation_inputs = self._get_navigation_inputs(data_batch) if self.config.navigation.enabled else None
 
         # Prepare all data (initial noise as list of flattened tensors per sample)
         (
@@ -3070,6 +3267,7 @@ class OmniMoTModel(ImaginaireModel):
                         packed_sequence_template=packed_sequence_template,
                         memory=memory,
                         has_noisy_actions=has_noisy_actions,
+                        navigation_inputs=navigation_inputs,
                     )
 
                 needs_text_cfg = guidance != 1.0
@@ -3482,7 +3680,37 @@ class OmniMoTModel(ImaginaireModel):
 
     @torch.no_grad()
     def validation_step(self, data_batch: dict[str, torch.Tensor], iteration: int):
-        pass
+        if self.config.navigation.enabled:
+            return self.training_step(data_batch, iteration)
+        return None
+
+    @torch.no_grad()
+    def encode_navigation_plan(self, data_batch: dict[str, Any]) -> dict[str, torch.Tensor]:
+        """Return slow-system latents for a separate fast navigation system.
+
+        This path does not sample a future video.  The caller supplies the
+        processor outputs emitted by :class:`InternNavVLNDataset` (or an
+        equivalent online preprocessor), including four trailing query slots.
+        """
+
+        if not self.config.navigation.enabled:
+            raise RuntimeError("This checkpoint was not configured as a navigation slow system.")
+        input_ids = self._get_navigation_batch_tensor(data_batch, "text_token_ids")
+        pixel_values = self._get_navigation_batch_tensor(data_batch, "navigation_pixel_values_videos")
+        video_grid = self._get_navigation_batch_tensor(data_batch, "navigation_video_grid_thw")
+        attention_mask = data_batch.get("navigation_attention_mask")
+        if attention_mask is not None:
+            attention_mask = self._get_navigation_batch_tensor(data_batch, "navigation_attention_mask")
+        plan_times = data_batch.get("trajectory_plan_times")
+        if plan_times is not None:
+            plan_times = self._get_navigation_batch_tensor(data_batch, "trajectory_plan_times")
+        return self.net.encode_navigation_context(
+            input_ids=input_ids,
+            pixel_values_videos=pixel_values,
+            video_grid_thw=video_grid,
+            attention_mask=attention_mask,
+            plan_times=plan_times,
+        )
 
     @torch.no_grad()
     def forward(self, xt, t):
@@ -4644,6 +4872,7 @@ class OmniMoTModel(ImaginaireModel):
         data_batch_packed: PackedSequence | None = None,
         memory: MemoryState | None = None,
         video_temporal_causal: bool | None = None,
+        navigation_inputs: dict[str, object] | None = None,
     ) -> dict:
         """
         Runs the MoT network on a packed multi-modal sequence to predict velocity (v) targets.
@@ -4669,6 +4898,7 @@ class OmniMoTModel(ImaginaireModel):
             packed_seq=data_batch_packed,
             memory=memory,
             video_temporal_causal=video_temporal_causal,
+            navigation_inputs=navigation_inputs,
         )
         output_dict = dict()
         output_dict["preds_vision"] = out_net["preds_vision"]
@@ -4678,6 +4908,8 @@ class OmniMoTModel(ImaginaireModel):
             output_dict["preds_sound"] = out_net["preds_sound"]
         for key, value in out_net.items():
             if "lbl_metadata_" in key:
+                output_dict[key] = value
+            elif key.startswith("navigation_"):
                 output_dict[key] = value
 
         return output_dict

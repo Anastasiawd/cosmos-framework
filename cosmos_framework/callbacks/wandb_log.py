@@ -140,8 +140,10 @@ class WandbCallback(Callback):
         self.final_loss_log.iter_count += 1
 
         for key in output_batch.keys():
-            # Curve can be plotted only on aggregated loss, not per-instance loss
-            if "loss" in key and "per_instance" not in key:
+            # Curves require scalar aggregate metrics, never per-instance tensors.
+            # Accuracy metrics are included so ranking gates can be evaluated
+            # with the same cross-rank reduction used for training losses.
+            if ("loss" in key or key.endswith("_accuracy")) and "per_instance" not in key:
                 if key not in self.final_all_loss_log:
                     self.final_all_loss_log[key] = _LossRecord()
                 self.final_all_loss_log[key].loss += output_batch[key].detach().float()

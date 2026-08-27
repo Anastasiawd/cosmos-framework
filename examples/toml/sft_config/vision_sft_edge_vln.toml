@@ -1,0 +1,139 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+# Four-query hierarchical-VLN slow system. The paired launcher injects the
+# trajectory normalization values from internnav_episodes.stats.json.
+
+[job]
+task       = "vfm"
+experiment = "vision_sft_edge_vln"
+project    = "cosmos3"
+group      = "vln_slow_system"
+name       = "vision_sft_edge_vln"
+wandb_mode = "disabled"
+
+[model]
+max_num_tokens_after_packing = 45056
+joint_attn_implementation    = "two_way"
+precision                    = "bfloat16"
+
+[model.ema]
+enabled         = true
+rate            = 0.1
+iteration_shift = 0
+
+[model.parallelism]
+data_parallel_shard_degree     = 4
+data_parallel_replicate_degree = 1
+context_parallel_shard_degree  = 1
+cfg_parallel_shard_degree      = 1
+
+[model.compile]
+enabled         = false
+compile_dynamic = false
+
+[model.activation_checkpointing]
+mode               = "full"
+save_ops_regex     = ["fmha"]
+preserve_rng_state = true
+determinism_check  = "default"
+
+[model.tokenizer]
+vae_path = "${oc.env:WAN_VAE_PATH}"
+
+[model.navigation]
+enabled                    = true
+num_trajectory_tokens      = 4
+trajectory_dim             = 4
+plan_times                 = [0.8, 1.6, 2.4, 3.2]
+time_fourier_frequencies   = 8
+trajectory_loss_weight     = 1.0
+ranking_loss_weight        = 10.0
+ranking_margin             = 0.05
+trajectory_mean            = [0.0, 0.0, 0.0, 0.0]
+trajectory_std             = [1.0, 1.0, 1.0, 1.0]
+
+[optimizer]
+betas = [0.9, 0.95]
+eps = 1.0e-6
+fused = true
+lr = 2e-4
+weight_decay = 0.01
+keys_to_select = [
+  "trajectory_",
+  "moe_gen",
+  "time_embedder",
+  "vae2llm",
+  "llm2vae",
+  "k_norm_und_for_gen",
+  "language_model.model.layers",
+  "language_model.model.embed_tokens",
+  "language_model.model.norm",
+]
+
+# Effective learning rates are fully specified in this TOML.  Quoted keys keep
+# the dotted parameter-name patterns literal when parsed by TOML/Hydra.
+[optimizer.lr_multipliers]
+# Base LR 2e-4 * 0.75 = 1.5e-4 for trajectory parameters.
+trajectory_                              = 0.75
+# Generator/reasoner: base LR 2e-4 * 0.1 = 2e-5.
+moe_gen                                  = 0.1
+time_embedder                            = 0.1
+vae2llm                                  = 0.1
+llm2vae                                  = 0.1
+k_norm_und_for_gen                       = 0.1
+"language_model.model.layers"           = 0.1
+"language_model.model.embed_tokens"     = 0.1
+"language_model.model.norm"             = 0.1
+
+[scheduler]
+# Global DataLoader micro-batch: 16 samples/GPU * 4 GPUs = 64.
+# Effective optimizer batch: 64 * grad_accum_iter=2 = 128, so 962,499 train
+# windows require 7,520 optimizer steps per complete permutation; one
+# 20,000-step cycle covers ~2.66 permutations.
+cycle_lengths      = [20000]
+f_max              = [1.0]
+f_min              = [0.1]
+f_start            = [0.0]
+verbosity_interval = 0
+warm_up_steps      = [500]
+
+[trainer]
+distributed_parallelism = "fsdp"
+grad_accum_iter          = 2
+logging_iter             = 50
+max_iter                 = 20000
+
+[trainer.callbacks.compile_tokenizer]
+compile_after_iterations = 3
+enabled                  = false
+
+[trainer.callbacks.grad_clip]
+clip_norm    = 0.5
+force_finite = true
+
+# Online sampling: regular and EMA draws every 1000 optimizer steps.
+# W&B artifacts land under every_n_sample_reg/reg_video_sample and
+# every_n_sample_ema/ema_video_sample.
+[trainer.callbacks.every_n_sample_reg]
+every_n          = 1000
+n_viz_sample     = 1
+n_sample_to_save = 1
+guidance         = [1.0]
+save_s3          = false
+
+[trainer.callbacks.every_n_sample_ema]
+every_n          = 1000
+n_viz_sample     = 1
+n_sample_to_save = 1
+guidance         = [1.0]
+save_s3          = false
+
+[checkpoint]
+keys_to_skip_loading = ["net_ema.", "trajectory_"]
+load_path            = "${oc.env:BASE_CHECKPOINT_PATH}"
+save_iter            = 1000
+
+[dataloader_train]
+# Per-GPU packed micro-batch. Global DataLoader batch is 16 * 4 GPUs = 64.
+max_samples_per_batch = 16

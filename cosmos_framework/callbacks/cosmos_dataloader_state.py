@@ -70,13 +70,19 @@ class CosmosDataLoaderStateCallback(Callback):
 
     checkpoint_component: str = "dataloader"
 
-    def __init__(self, name: str = "", distributor_type: str | None = None) -> None:
+    def __init__(
+        self,
+        name: str = "",
+        distributor_type: str | None = None,
+        log_every_n_steps: int | None = None,
+    ) -> None:
         # distributor_type is accepted but unused — it exists only so that Hydra
         # struct-merging over the legacy DataLoaderStateCallback entry (which
         # carries distributor_type="${data_setting.distributor_type}") does not
         # raise an unexpected-keyword-argument error at instantiation time.
         super().__init__()
         self.name = name
+        self.log_every_n_steps = log_every_n_steps
         self.config: Any = None
         self.state: dict[int, _WorkerState] = {}
 
@@ -84,12 +90,27 @@ class CosmosDataLoaderStateCallback(Callback):
     def _env_prefix(self) -> str:
         return f"COSMOS_DL_STATE_{self.name}_" if self.name else "COSMOS_DL_STATE_"
 
-    def _update_state_from_batch(self, data_batch: dict[str, torch.Tensor]) -> None:
+    @staticmethod
+    def _metadata_values(value: Any, name: str) -> list[int]:
+        """Normalize plain or packed scalar metadata to a list of ints."""
+
+        if isinstance(value, torch.Tensor):
+            return [int(item) for item in value.reshape(-1).tolist()]
+        if isinstance(value, (list, tuple)):
+            result: list[int] = []
+            for item in value:
+                result.extend(CosmosDataLoaderStateCallback._metadata_values(item, name))
+            return result
+        if isinstance(value, (int, bool)):
+            return [int(value)]
+        raise TypeError(f"Unsupported {name} metadata type: {type(value).__name__}.")
+
+    def _update_state_from_batch(self, data_batch: dict[str, Any]) -> None:
         if "sample_worker_id" not in data_batch:
             return  # IterableDistributor / no position metadata
-        worker_ids = data_batch["sample_worker_id"].tolist()
-        epochs = data_batch["sample_epoch"].tolist()
-        indices = data_batch["sample_index"].tolist()
+        worker_ids = self._metadata_values(data_batch["sample_worker_id"], "sample_worker_id")
+        epochs = self._metadata_values(data_batch["sample_epoch"], "sample_epoch")
+        indices = self._metadata_values(data_batch["sample_index"], "sample_index")
         for worker_id, epoch, index in zip(worker_ids, epochs, indices, strict=True):
             cur = self.state.get(worker_id)
             if cur is None:
@@ -115,7 +136,8 @@ class CosmosDataLoaderStateCallback(Callback):
         loss: torch.Tensor,
         iteration: int = 0,
     ) -> None:
-        if self.config and iteration % self.config.trainer.logging_iter == 0:
+        logging_interval = self.log_every_n_steps or (self.config.trainer.logging_iter if self.config else None)
+        if logging_interval is not None and iteration % logging_interval == 0:
             msg = "\n"
             for wid, s in self.state.items():
                 msg += f"worker {wid}: epoch={s.epoch}, index={s.index}\n"
@@ -171,8 +193,7 @@ class JointCosmosDataLoaderStateCallback(Callback):
         super().__init__()
         self._outer = outer_loader
         self._inner: dict[str, CosmosDataLoaderStateCallback] = {
-            name: CosmosDataLoaderStateCallback(name=name)
-            for name in outer_loader._names
+            name: CosmosDataLoaderStateCallback(name=name) for name in outer_loader._names
         }
         self.config: Any = None
 

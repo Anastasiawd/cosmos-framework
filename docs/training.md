@@ -98,6 +98,117 @@ uvx hf@latest download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth \
 
 </details>
 
+<details><summary><b>Hierarchical VLN slow system (Cosmos3-Edge, InternData)</b></summary>
+
+Jointly trains four reasoner trajectory queries and the Edge future-video
+generator. The RGB reasoner history is `[t-60,t-45,t-30,t-15,t]` at source
+30 FPS (left-padding with frame 0 is allowed). The generator input is exactly
+`[I_t,I_{t+3},...,I_{t+96}]`: `I_t` is a clean condition and only the 32
+future RGB frames contribute to CFM. Windows are retained only when
+`t+96 < N`; future tail padding is forbidden. The four egocentric SE(2)
+waypoints correspond to source offsets `[24,48,72,96]`, or
+`[0.8,1.6,2.4,3.2]` seconds. Each target is
+`(right,forward,sin(yaw),cos(yaw))` in the current camera-pose frame. InternData
+uses a world-Z-up frame but domain-specific camera pitch. Targets therefore
+project camera local -Z onto world XY and construct a yaw-only right/forward
+frame; camera pitch never shortens the planar displacement.
+
+RGB is intentional for the first training stage: it matches the pretrained
+three-channel SigLIP2/Wan pathways. Depth remains available in InternData for
+a later separately encoded ablation; it is not packed as a fourth channel.
+
+```shell
+export DATASET_PATH=$HOME/dataset/InternData
+
+# Audits FPS/poses/instructions, enforces strict future windows, creates a
+# scene-disjoint 98/2 train/validation split, and computes trajectory stats.
+uv run python tools/build_internnav_manifest.py "$DATASET_PATH"
+
+# Prepare Cosmos3-Edge DCP + Wan2.2 VAE as in the standard Edge recipe, then:
+export BASE_CHECKPOINT_PATH=/path/to/Cosmos3-Edge-DCP
+export WAN_VAE_PATH=/path/to/Wan2.2_VAE.pth
+export OUTPUT_ROOT=$PWD/outputs/train
+```
+
+The implementation and dataset audit are complete, but the end-to-end training
+path is **not** considered validated until the local Edge DCP and Wan VAE are
+available and all four gates below pass, in order:
+
+```shell
+# Gate 1: repeatedly train exactly 32 strict windows (500-step cap, 20-step warm-up).
+VLN_STAGE=overfit bash examples/launch_sft_vision_edge_vln.sh
+
+# Gate 2: two optimizer steps on all four H200s.
+VLN_STAGE=smoke bash examples/launch_sft_vision_edge_vln.sh
+
+# Gate 3: use the same OUTPUT_ROOT and job name; strict same-job resume loads
+# iter_2 and executes steps 3 and 4.
+VLN_STAGE=resume bash examples/launch_sft_vision_edge_vln.sh
+
+# Gate 4: only after gates 1-3 pass, start the 25k production run.
+VLN_STAGE=train VLN_WANDB_MODE=offline bash examples/launch_sft_vision_edge_vln.sh
+```
+
+Gate 1 passes only when `trajectory_loss` and positive
+`flow_matching_loss_vision` clearly decrease and margin-satisfied
+`cfm_ranking_accuracy` exceeds 0.90; the negative CFM branch must remain finite
+and separated by the margin rather than being expected to decrease. The
+accuracy is computed per sample as
+`mean_i[negative_cfm_i >= positive_cfm_i + 0.05]`, matching the per-sample
+hinge reduction rather than comparing two batch-averaged scalars. Gate 2 must
+show finite positive and negative CFM metrics, successful joint backward, sane
+peak memory on every GPU, and the expected FSDP optimizer groups at effective
+LRs `1e-4`, `1e-5`, and `2e-6`; optimizer construction logs every `(LR, WD)`
+group and its tensor/element count. Gate 3 passes only when the log reports a
+strict same-job restore of `model`, `optim`, `scheduler`, and `trainer`, then
+reaches steps 3-4 without missing trajectory or EMA keys. InternNav does not
+promise position-stateful iterable-dataloader resume; that optional checkpoint
+component may be absent and is not part of this gate.
+`keys_to_skip_loading` applies only to the initial warm start, not same-job
+resume.
+
+The three validation stages enable local W&B offline logging automatically;
+use `VLN_WANDB_MODE=online` instead if the node is authenticated. Production
+keeps the repository's disabled default unless `VLN_WANDB_MODE` is set, so the
+command above explicitly selects offline logging for the first-500-step gate.
+
+The 4×H200 recipe uses BF16 FSDP4, a packed micro-batch of up to 8 samples per
+GPU and two-step gradient accumulation (effective global batch up to 64), AdamW
+`(0.9,0.95)`, 1,000 warm-up steps, and 25,000 optimizer steps. Effective
+learning rates are `1e-4` for new trajectory modules, `1e-5` for the generator
+path, and `2e-6` for the
+lightly tuned reasoner path. The video CFM term has weight 10, trajectory
+Smooth-L1 weight 5, and per-sample shuffled-prompt hinge ranking weight 1 with
+margin 0.05. The launcher reads normalization values from the generated
+`internnav_episodes.stats.json`.
+
+The 4×H200 batch-8 smoke test at generator LR `5e-5` reported global pre-clip
+norms 300 and 302 against the `0.5` threshold, so the production default is
+`1e-5`; trajectory LR remains `1e-4`. During the first 500 production steps,
+continue watching CFM stability, clipping frequency, and EMA preview quality.
+To reproduce the original generator LR as a separate ablation, use a fresh run:
+
+```shell
+VLN_STAGE=train \
+VLN_WANDB_MODE=offline \
+VLN_GENERATOR_LR=5e-5 \
+VLN_RUN_NAME=vision_sft_edge_vln_genlr5e5 \
+bash examples/launch_sft_vision_edge_vln.sh
+```
+
+Use a fresh job name because a same-job resume correctly restores the saved
+optimizer/scheduler state, including its original learning rates. No structural
+change is recommended based on these early diagnostics.
+
+For evaluation videos use 448×256, 33 frames including the clean current
+frame, 10 FPS, UniPC 30 steps, shift 3, and guidance 1. The recipe writes one
+local EMA preview every 1,000 optimizer steps. The slow-system-only API is
+`OmniMoTModel.encode_navigation_plan`; it returns reasoner context
+embeddings/mask, four trajectory embeddings, decoded waypoints, and plan
+times without designing or invoking a fast system.
+
+</details>
+
 <details><summary><b>Reasoner Alignment SFT with LLaVA-OneVision (vfm-vlm)</b></summary>
 
 Alignment SFT for the Reasoner variant on the [lmms-lab/LLaVA-OneVision-Data](https://huggingface.co/datasets/lmms-lab/LLaVA-OneVision-Data) dataset (streamed from HF Hub). Skips Step 2: by default the backbone `Qwen/Qwen3-VL-8B-Instruct` is fetched from the HF Hub by the model downloader at startup — no DCP conversion needed and no required env vars. To instead start from a merged Cosmos3 reasoner snapshot (Cosmos3-Nano LM merged onto the Qwen3-VL visual tower), build it with `convert_model_to_vlm_safetensors` (see [Step 2](#step-2--prepare-checkpoint)) and point `VLM_SAFETENSORS_PATH` at it — same mechanism as the VideoPhy-2 recipe below.
@@ -240,6 +351,7 @@ Each launcher's default paths come from the `DATASET_PATH` + `BASE_CHECKPOINT_PA
 | `launch_sft_vision_nano.sh`    | Generator SFT      | `BridgeData2-Subset-Synthetic-Captions/sft_dataset_bridge` | `Cosmos3-Nano`                                                     |
 | `launch_sft_vision_super.sh`   | Generator SFT      | `BridgeData2-Subset-Synthetic-Captions/sft_dataset_bridge` | `Cosmos3-Super`                                                    |
 | `launch_sft_vision_edge.sh`    | Generator SFT      | `BridgeData2-Subset-Synthetic-Captions/sft_dataset_bridge` | `Cosmos3-Edge`                                                     |
+| `launch_sft_vision_edge_vln.sh`| VLN slow-system SFT| `$HOME/dataset/InternData`                                | `Cosmos3-Edge`                                                     |
 | `launch_sft_llava_ov.sh`       | Reasoner SFT       | (none; dataset streams from HF Hub)                        | (none; backbone fetched at startup, or set `VLM_SAFETENSORS_PATH`) |
 | `launch_sft_videophy2_nano.sh` | Reasoner SFT       | (none; set `VIDEOPHYSICS_ROOT` env)                        | (none; set `VLM_SAFETENSORS_PATH` env)                             |
 | `launch_sft_videophy2_super.sh`| Reasoner SFT       | (none; set `VIDEOPHYSICS_ROOT` env)                        | (none; set `VLM_SAFETENSORS_PATH` env — Cosmos3-Super-VLM merge)   |

@@ -101,6 +101,20 @@ class TestBuildHydraOverrides:
         assert "experiment=vision_sft_nano" in overrides
         assert any(o.startswith("optimizer.lr=") for o in overrides), overrides
 
+    def test_lr_multiplier_patterns_are_kept_out_of_hydra_paths(self) -> None:
+        raw = {
+            "job": {"task": "vfm", "experiment": "vision_sft_nano"},
+            "optimizer": {
+                "lr": 2.0e-4,
+                "lr_multipliers": {
+                    "trajectory_": 1.0,
+                    "language_model.model.layers": 0.1,
+                },
+            },
+        }
+        overrides = build_hydra_overrides(raw)
+        assert not any(o.startswith("optimizer.lr_multipliers") for o in overrides), overrides
+
 
 # --------------------------------------------------------------------------- #
 # 3. end-to-end load_experiment_from_toml on the shipped vision_sft_nano recipe #
@@ -192,6 +206,30 @@ class TestEndToEndLoader:
         config = _load_or_skip(toml_path)
 
         assert config.custom == {}
+
+    def test_lr_multiplier_dotted_patterns_remain_literal(self, tmp_path: Path, _dummy_recipe_env: None) -> None:
+        toml_path = tmp_path / "literal_lr_patterns.toml"
+        toml_path.write_text(
+            _BASE_TOML
+            + """
+[optimizer]
+lr = 2.0e-4
+
+[optimizer.lr_multipliers]
+trajectory_ = 1.0
+"language_model.model.layers" = 0.1
+"language_model.model.norm" = 0.1
+"""
+        )
+
+        config = _load_or_skip(toml_path)
+
+        assert config.optimizer.lr == 2.0e-4
+        assert config.optimizer.lr_multipliers == {
+            "trajectory_": 1.0,
+            "language_model.model.layers": 0.1,
+            "language_model.model.norm": 0.1,
+        }
 
 
 # --------------------------------------------------------------------------- #

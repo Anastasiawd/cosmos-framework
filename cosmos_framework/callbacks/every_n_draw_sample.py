@@ -20,11 +20,10 @@ from PIL import Image, ImageDraw, ImageFont
 
 from cosmos_framework.callbacks.every_n import EveryN
 from cosmos_framework.model._base import ImaginaireModel
+from cosmos_framework.model.generator.mot.context_parallel_utils import broadcast_context_parallel_object
+from cosmos_framework.tools.visualize.video import save_img_or_video
 from cosmos_framework.utils import distributed, log, misc
 from cosmos_framework.utils.easy_io import easy_io
-from cosmos_framework.tools.visualize.video import save_img_or_video
-
-from cosmos_framework.model.generator.mot.context_parallel_utils import broadcast_context_parallel_object
 from cosmos_framework.utils.generator.data_utils import slice_data_batch
 from cosmos_framework.utils.generator.multiview import (
     decode_multiview_latent_per_view,
@@ -215,8 +214,6 @@ def _is_lidar_visualization_batch(data_batch: dict[str, Any]) -> bool:
         _first_metadata_string(data_batch.get("vision_tokenizer_type")) == "lidar"
         or _first_metadata_string(data_batch.get("dataset_name")) == "lidar_transfer"
     )
-
-
 
 
 def _to_display_row(pixels: torch.Tensor, *, colorize_lidar: bool = False) -> torch.Tensor:
@@ -652,6 +649,7 @@ class EveryNDrawSample(EveryN):
         is_ema (bool, optional): whether the callback is run for ema model. Defaults to False.
         use_negative_prompt (bool, optional): whether to use negative prompt. Defaults to False.
         fps (int, optional): frames per second when saving the video. Defaults to 16.
+        shift (float, optional): rectified-flow sampling shift. Defaults to 5.
     """
 
     def __init__(
@@ -670,6 +668,7 @@ class EveryNDrawSample(EveryN):
         use_negative_prompt: bool = False,
         prompt_type: str = "t5_xxl",
         fps: int = 16,
+        shift: float = 5.0,
         run_at_start: bool = False,
     ) -> None:
         # s3: # files: min(n_sample_to_save, data instance)  # per file: min(batch_size, n_viz_sample)
@@ -690,6 +689,7 @@ class EveryNDrawSample(EveryN):
         self.num_sampling_step = num_sampling_step
         self.rank = distributed.get_rank()
         self.fps = fps
+        self.shift = shift
         self.data_parallel_id = self.rank
         # Overwritten in on_train_start once the model's meshes are known.
         self.is_replica_leader = True
@@ -904,6 +904,7 @@ class EveryNDrawSample(EveryN):
                 guidance=guidance,
                 n_sample=1,
                 num_steps=self.num_sampling_step,
+                shift=self.shift,
                 has_negative_prompt=True if self.use_negative_prompt else False,
                 seed=[iteration],
             )
@@ -1228,6 +1229,7 @@ class EveryNDrawSample(EveryN):
                 guidance=guidance,
                 n_sample=n_viz_sample,
                 num_steps=self.num_sampling_step,
+                shift=self.shift,
                 has_negative_prompt=True if self.use_negative_prompt else False,
                 seed=list(range(iteration, iteration + n_viz_sample)),
             )

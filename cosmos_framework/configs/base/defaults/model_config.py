@@ -5,7 +5,6 @@ from typing import Any, Literal
 
 import attrs
 
-from cosmos_framework.utils.lazy_config import LazyDict
 from cosmos_framework.configs.base.defaults.activation_checkpointing import ActivationCheckpointingConfig
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.ema import EMAConfig
@@ -14,6 +13,7 @@ from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.configs.base.defaults.reasoner import VLMConfig
 from cosmos_framework.model.generator.utils.load_balancing_stats import LBLConfig
+from cosmos_framework.utils.lazy_config import LazyDict
 
 # Mirrors ``cosmos3.common.args.AttentionIOLayout``. Defined locally on purpose: importing
 # the ``cosmos3`` workspace package at module scope makes the whole cosmos3 config tree
@@ -143,6 +143,28 @@ class FixedStepSamplerConfig:
     sample_type: str = "sde"
 
 
+@attrs.define(slots=False)
+class NavigationConditioningConfig:
+    """Condition a video generator on a four-query VLN reasoner plan.
+
+    The feature is opt-in so existing Cosmos3 checkpoints and recipes retain
+    their exact parameter layout.  When enabled, the reasoner consumes an RGB
+    history and instruction, appends learned plan-time queries, and exposes
+    their hidden states to both a waypoint decoder and the generation tower.
+    """
+
+    enabled: bool = False
+    num_trajectory_tokens: int = 4
+    trajectory_dim: int = 4  # egocentric (right, forward, sin(yaw), cos(yaw))
+    plan_times: list[float] = attrs.field(factory=lambda: [0.8, 1.6, 2.4, 3.2])
+    time_fourier_frequencies: int = 8
+    trajectory_loss_weight: float = 5.0
+    ranking_loss_weight: float = 1.0
+    ranking_margin: float = 0.05
+    trajectory_mean: list[float] = attrs.field(factory=lambda: [0.0, 0.0, 0.0, 0.0])
+    trajectory_std: list[float] = attrs.field(factory=lambda: [1.0, 1.0, 1.0, 1.0])
+
+
 # Don't have any defaults and init only in config file.
 @attrs.define(slots=False)
 class OmniMoTModelConfig:
@@ -198,6 +220,9 @@ class OmniMoTModelConfig:
 
     # Optional fixed-step sampler for distilled models (None for base models).
     fixed_step_sampler_config: FixedStepSamplerConfig | None = None
+
+    # Optional hierarchical-navigation slow-system conditioning.
+    navigation: NavigationConditioningConfig = NavigationConditioningConfig()
 
     # Model configs
     vlm_config: VLMConfig = VLMConfig()

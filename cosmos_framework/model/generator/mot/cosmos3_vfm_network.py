@@ -10,11 +10,13 @@ from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_utils import PreTrainedModel
 
-from cosmos_framework.utils import log
 from cosmos_framework.configs.base.defaults.flex_attention import (
     FlexBackendPreference,
     NoisyAttentionScope,
 )
+from cosmos_framework.data.generator.sequence_packing import ModalityData, PackedSequence
+from cosmos_framework.data.generator.sequence_packing.natten import verify_natten_parameter_list
+from cosmos_framework.data.generator.sequence_packing.runtime import get_causal_seq, get_full_only_seq
 from cosmos_framework.model.generator.mot.attention import SplitInfo, build_packed_sequence
 from cosmos_framework.model.generator.mot.context_parallel_utils import (
     get_context_parallel_last_hidden_state,
@@ -28,9 +30,7 @@ from cosmos_framework.model.generator.mot.flex_attention import (
 )
 from cosmos_framework.model.generator.mot.modeling_utils import TimestepEmbedder, has_noisy_tokens
 from cosmos_framework.model.generator.utils.memory import MemoryState
-from cosmos_framework.data.generator.sequence_packing import ModalityData, PackedSequence
-from cosmos_framework.data.generator.sequence_packing.natten import verify_natten_parameter_list
-from cosmos_framework.data.generator.sequence_packing.runtime import get_causal_seq, get_full_only_seq
+from cosmos_framework.utils import log
 
 
 class Cosmos3VFMNetworkConfig(PretrainedConfig):
@@ -71,6 +71,7 @@ class Cosmos3VFMNetworkConfig(PretrainedConfig):
         temporal_compression_factor_sound=1,
         sound_latent_fps: int = 25,
         enable_input_bias: bool = True,
+        navigation_config: dict | None = None,
         **kwargs,
     ):
         self.vision_gen = vision_gen
@@ -104,6 +105,7 @@ class Cosmos3VFMNetworkConfig(PretrainedConfig):
         self.natten_parameter_list = natten_parameter_list
         self.video_temporal_causal = video_temporal_causal
         self.enable_input_bias = enable_input_bias
+        self.navigation_config = dict(navigation_config or {})
 
         # action related parameters
         self.action_gen = action_gen  # whether to generate action tokens
@@ -216,6 +218,34 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             self.llm2sound = nn.Linear(self.hidden_size, config.sound_dim)
             self.sound_modality_embed = nn.Parameter(torch.zeros(self.hidden_size))
 
+        self.navigation_enabled = bool(config.navigation_config.get("enabled", False))
+        if self.navigation_enabled:
+            num_queries = int(config.navigation_config["num_trajectory_tokens"])
+            trajectory_dim = int(config.navigation_config["trajectory_dim"])
+            num_frequencies = int(config.navigation_config["time_fourier_frequencies"])
+            plan_times = list(config.navigation_config["plan_times"])
+            if num_queries != 4 or len(plan_times) != num_queries:
+                raise ValueError(
+                    "VLN navigation requires exactly four plan queries and four plan times; "
+                    f"got {num_queries} queries and {len(plan_times)} times."
+                )
+            if trajectory_dim != 4:
+                raise ValueError(f"Egocentric SE(2) navigation requires trajectory_dim=4, got {trajectory_dim}.")
+            if num_frequencies < 1:
+                raise ValueError("time_fourier_frequencies must be positive.")
+            self.num_trajectory_tokens = num_queries
+            self.trajectory_dim = trajectory_dim
+            self.trajectory_plan_times = tuple(float(value) for value in plan_times)
+            self.trajectory_num_time_frequencies = num_frequencies
+            self.trajectory_query_tokens = nn.Parameter(torch.empty(num_queries, self.hidden_size))
+            self.trajectory_time_projection = nn.Linear(num_frequencies * 2, self.hidden_size)
+            self.trajectory_norm = nn.LayerNorm(self.hidden_size)
+            self.trajectory_head = nn.Sequential(
+                nn.Linear(self.hidden_size, self.hidden_size),
+                nn.SiLU(),
+                nn.Linear(self.hidden_size, trajectory_dim),
+            )
+
         self.config = config
         self.parallel_dims = None
 
@@ -268,6 +298,18 @@ class Cosmos3VFMNetwork(PreTrainedModel):
 
             std = 1.0 / math.sqrt(self.hidden_size)
             torch.nn.init.trunc_normal_(self.sound_modality_embed, std=std, a=-3 * std, b=3 * std)
+
+        if self.navigation_enabled:
+            std = 1.0 / math.sqrt(self.hidden_size)
+            torch.nn.init.trunc_normal_(self.trajectory_query_tokens, std=std, a=-3 * std, b=3 * std)
+            torch.nn.init.trunc_normal_(self.trajectory_time_projection.weight, std=std, a=-3 * std, b=3 * std)
+            torch.nn.init.zeros_(self.trajectory_time_projection.bias)
+            torch.nn.init.ones_(self.trajectory_norm.weight)
+            torch.nn.init.zeros_(self.trajectory_norm.bias)
+            for module in self.trajectory_head:
+                if isinstance(module, nn.Linear):
+                    torch.nn.init.trunc_normal_(module.weight, std=std, a=-3 * std, b=3 * std)
+                    torch.nn.init.zeros_(module.bias)
 
         self.language_model.init_weights(buffer_device=buffer_device)
 
@@ -961,11 +1003,261 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             )  # list of [C,T] per sample
             output_dict.update(preds_sound=preds_sound)
 
+    @staticmethod
+    def _navigation_tensor(value: object, name: str) -> torch.Tensor:
+        """Unwrap a tensor already normalized by :class:`OmniMoTModel`."""
+
+        while isinstance(value, (list, tuple)) and len(value) == 1:
+            value = value[0]
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"navigation input {name!r} must resolve to a tensor, got {type(value).__name__}.")
+        return value
+
+    def _navigation_text_batch(
+        self,
+        packed_seq: PackedSequence,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Recover a padded reasoner batch from the flattened packed text.
+
+        The VFM packer stores all text spans consecutively in ``text_ids`` while
+        ``split_lens``/``attn_modes`` retain the per-sample boundaries.  Each
+        navigation text span ends in four trajectory slots followed by the
+        packer's EOS and beginning-of-generation tokens.
+        """
+
+        if not isinstance(packed_seq.text_ids, torch.Tensor):
+            raise TypeError("Navigation requires finalized tensor text_ids.")
+        if len(packed_seq.split_lens) != len(packed_seq.attn_modes):
+            raise ValueError("Packed split_lens and attn_modes must have the same length.")
+        text_lengths = [
+            int(split_len)
+            for split_len, attn_mode in zip(packed_seq.split_lens, packed_seq.attn_modes, strict=True)
+            if attn_mode == "causal"
+        ]
+        if len(text_lengths) != len(packed_seq.sample_lens):
+            raise ValueError(
+                "Navigation requires exactly one causal text split per packed sample; "
+                f"got {len(text_lengths)} text splits for {len(packed_seq.sample_lens)} samples."
+            )
+        if sum(text_lengths) != packed_seq.text_ids.numel():
+            raise ValueError(
+                "Packed navigation text boundaries do not cover text_ids: "
+                f"sum(text_lengths)={sum(text_lengths)} versus text_ids={packed_seq.text_ids.numel()}."
+            )
+
+        minimum_text_length = self.num_trajectory_tokens + 2
+        if any(length < minimum_text_length for length in text_lengths):
+            raise ValueError(
+                "Each navigation text split needs trajectory slots plus EOS/BOV; "
+                f"got lengths {text_lengths} with minimum {minimum_text_length}."
+            )
+
+        lengths = torch.tensor(text_lengths, device=packed_seq.text_ids.device, dtype=torch.long)
+        max_length = int(max(text_lengths))
+        input_ids = packed_seq.text_ids.new_zeros((len(text_lengths), max_length))
+        attention_mask = packed_seq.text_ids.new_zeros((len(text_lengths), max_length))
+        cursor = 0
+        for sample_index, length in enumerate(text_lengths):
+            input_ids[sample_index, :length] = packed_seq.text_ids[cursor : cursor + length]
+            attention_mask[sample_index, :length] = 1
+            cursor += length
+
+        query_offsets = (
+            lengths[:, None]
+            - 2
+            - self.num_trajectory_tokens
+            + torch.arange(self.num_trajectory_tokens, device=lengths.device, dtype=torch.long)[None]
+        )
+        return input_ids, attention_mask, query_offsets
+
+    def _encode_navigation_context(
+        self,
+        input_ids: torch.Tensor,
+        pixel_values_videos: torch.Tensor,
+        video_grid_thw: torch.Tensor,
+        *,
+        query_offsets: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        plan_times: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Encode RGB history + instruction and predict four trajectory tokens.
+
+        ``input_ids`` already contains four placeholder positions.  Their word
+        embeddings are replaced by learned query embeddings augmented with
+        Fourier plan-time features before the reasoner-only forward.  The
+        returned full hidden sequence is then suitable for direct use as the
+        generator's understanding stream.
+        """
+
+        if not self.navigation_enabled:
+            raise RuntimeError("Navigation conditioning is disabled in this checkpoint.")
+        if input_ids.ndim == 1:
+            input_ids = input_ids.unsqueeze(0)
+        if input_ids.ndim != 2:
+            raise ValueError(f"Navigation input_ids must have shape [B,T], got {tuple(input_ids.shape)}.")
+        input_ids = input_ids.to(device=self.trajectory_query_tokens.device, dtype=torch.long)
+        batch_size, prompt_length = input_ids.shape
+        pixel_values_videos = pixel_values_videos.reshape(-1, pixel_values_videos.shape[-1]).to(device=input_ids.device)
+        video_grid_thw = video_grid_thw.reshape(-1, 3).to(device=input_ids.device, dtype=torch.long)
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids)
+        else:
+            attention_mask = attention_mask.reshape(batch_size, -1).to(device=input_ids.device, dtype=torch.long)
+        if attention_mask.shape != input_ids.shape:
+            raise ValueError(
+                f"Navigation attention mask must match input ids, got {tuple(attention_mask.shape)} and "
+                f"{tuple(input_ids.shape)}."
+            )
+        prompt_lengths = attention_mask.sum(dim=1, dtype=torch.long)
+
+        if query_offsets is None:
+            query_offsets = (
+                prompt_lengths[:, None]
+                - self.num_trajectory_tokens
+                + torch.arange(self.num_trajectory_tokens, device=input_ids.device, dtype=torch.long)[None]
+            )
+        else:
+            query_offsets = query_offsets.to(device=input_ids.device, dtype=torch.long)
+            if query_offsets.ndim == 1:
+                query_offsets = query_offsets.unsqueeze(0)
+        if query_offsets.shape != (batch_size, self.num_trajectory_tokens):
+            raise ValueError(
+                "Expected one trajectory-query offset row per sample, got "
+                f"{tuple(query_offsets.shape)} for batch {batch_size}."
+            )
+        if query_offsets.min() < 0 or query_offsets.max() >= prompt_length:
+            raise ValueError(f"Trajectory query offsets are out of bounds for {prompt_length} text tokens.")
+        if torch.any(query_offsets >= prompt_lengths[:, None]):
+            raise ValueError("Trajectory query offsets must address non-padding prompt tokens.")
+
+        ensure_vision_tower = getattr(self.language_model, "_ensure_vision_tower", None)
+        if not callable(ensure_vision_tower):
+            raise TypeError("Navigation conditioning requires the Cosmos3-Edge Nemotron vision reasoner.")
+        ensure_vision_tower()
+        # SigLIP2 is a fixed observation encoder.  Gradients still pass through
+        # its outputs into the reasoner/query pathway, but its weights are not
+        # optimized or checkpoint-expanded by this recipe. Edge creates this
+        # tower lazily after FSDP wrapping; detach the frozen module from the
+        # registered module tree so DCP does not save a full unsharded copy on
+        # every rank. The object remains reachable as ``language_model.visual``.
+        visual = self.language_model.visual
+        visual.requires_grad_(False)
+        visual.eval()
+        if self.language_model._modules.get("visual") is visual:
+            del self.language_model._modules["visual"]
+            object.__setattr__(self.language_model, "visual", visual)
+
+        from cosmos_framework.model.generator.reasoner.nemotron_3_dense_vl.reasoner_multimodal_utils import (
+            prepare_multimodal_reasoner_inputs,
+        )
+
+        inputs_embeds, visual_pos_masks, deepstack_visual_embeds, position_ids, _ = prepare_multimodal_reasoner_inputs(
+            self.language_model,
+            input_ids=input_ids,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            attention_mask=attention_mask,
+        )
+
+        if plan_times is None:
+            plan_times = (
+                torch.tensor(
+                    self.trajectory_plan_times,
+                    device=inputs_embeds.device,
+                    dtype=torch.float32,
+                )
+                .unsqueeze(0)
+                .expand(batch_size, -1)
+            )
+        else:
+            plan_times = plan_times.to(device=inputs_embeds.device, dtype=torch.float32)
+            if plan_times.numel() == self.num_trajectory_tokens:
+                plan_times = plan_times.reshape(1, self.num_trajectory_tokens).expand(batch_size, -1)
+            else:
+                plan_times = plan_times.reshape(batch_size, -1)
+        if plan_times.shape != (batch_size, self.num_trajectory_tokens):
+            raise ValueError(
+                f"Expected plan times [{batch_size},{self.num_trajectory_tokens}], got {tuple(plan_times.shape)}."
+            )
+        frequencies = torch.pow(
+            2.0,
+            torch.arange(self.trajectory_num_time_frequencies, device=inputs_embeds.device, dtype=torch.float32),
+        )
+        angles = torch.pi * plan_times[..., None] * frequencies
+        time_features = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+        query_inputs = self.trajectory_query_tokens.unsqueeze(0) + self.trajectory_time_projection(
+            time_features.to(dtype=self.trajectory_time_projection.weight.dtype)
+        )
+        inputs_embeds = inputs_embeds.clone()
+        batch_indexes = torch.arange(batch_size, device=inputs_embeds.device, dtype=torch.long)[:, None]
+        inputs_embeds[batch_indexes, query_offsets] = query_inputs.to(dtype=inputs_embeds.dtype)
+
+        hidden = self.language_model.model.reasoner_forward(
+            input_ids=None,
+            cache=None,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            visual_pos_masks=visual_pos_masks,
+            deepstack_visual_embeds=deepstack_visual_embeds,
+        )
+        trajectory_embeddings = hidden[batch_indexes, query_offsets]
+        trajectory_normalized = self.trajectory_head(self.trajectory_norm(trajectory_embeddings))
+        mean = trajectory_normalized.new_tensor(self.config.navigation_config["trajectory_mean"]).view(1, 1, -1)
+        std = trajectory_normalized.new_tensor(self.config.navigation_config["trajectory_std"]).view(1, 1, -1)
+        if mean.shape[-1] != self.trajectory_dim or torch.any(std <= 0):
+            raise ValueError("Navigation trajectory_mean/std must have four entries and positive std values.")
+        trajectory_decoded = trajectory_normalized * std + mean
+
+        reasoner_attention_mask = attention_mask.to(dtype=torch.bool)
+        nonquery_mask = reasoner_attention_mask.clone()
+        nonquery_mask[batch_indexes, query_offsets] = False
+        context_lengths = nonquery_mask.sum(dim=1, dtype=torch.long)
+        max_context_length = int(context_lengths.max().item())
+        context_embeddings = hidden.new_zeros((batch_size, max_context_length, hidden.shape[-1]))
+        context_attention_mask = torch.zeros((batch_size, max_context_length), dtype=torch.bool, device=hidden.device)
+        for sample_index in range(batch_size):
+            sample_context = hidden[sample_index, nonquery_mask[sample_index]]
+            sample_context_length = sample_context.shape[0]
+            context_embeddings[sample_index, :sample_context_length] = sample_context
+            context_attention_mask[sample_index, :sample_context_length] = True
+        return {
+            "reasoner_hidden_states": hidden,
+            "reasoner_attention_mask": reasoner_attention_mask,
+            "context_embeddings": context_embeddings,
+            "context_attention_mask": context_attention_mask,
+            "trajectory_embeddings": trajectory_embeddings,
+            "trajectory_normalized": trajectory_normalized,
+            "trajectory_decoded": trajectory_decoded,
+            "plan_times": plan_times,
+        }
+
+    def encode_navigation_context(
+        self,
+        input_ids: torch.Tensor,
+        pixel_values_videos: torch.Tensor,
+        video_grid_thw: torch.Tensor,
+        *,
+        query_offsets: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        plan_times: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """FSDP-registerable public wrapper for slow-system-only inference."""
+
+        return self._encode_navigation_context(
+            input_ids=input_ids,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            query_offsets=query_offsets,
+            attention_mask=attention_mask,
+            plan_times=plan_times,
+        )
+
     def forward(
         self,
         packed_seq: PackedSequence,
         memory: MemoryState | None = None,
         video_temporal_causal: bool | None = None,
+        navigation_inputs: dict[str, object] | None = None,
     ) -> dict:
         """
         Forward pass for Cosmos3VFMNetwork.
@@ -992,7 +1284,33 @@ class Cosmos3VFMNetwork(PreTrainedModel):
         # This is intentional for proper batch norm / dropout behavior
         # assert self.training, "Cosmos3VFMNetwork only supports training mode"
 
-        packed_sequence, target_dtype = self._encode_text(packed_seq)  # packed_sequence: [N_total,hidden_size]
+        navigation_output: dict[str, torch.Tensor] | None = None
+        if self.navigation_enabled:
+            if navigation_inputs is None:
+                raise ValueError("navigation_inputs are required when navigation conditioning is enabled.")
+            text_len = packed_seq.text_ids.numel()
+            navigation_input_ids, navigation_attention_mask, query_offsets = self._navigation_text_batch(packed_seq)
+            navigation_output = self._encode_navigation_context(
+                input_ids=navigation_input_ids,
+                pixel_values_videos=self._navigation_tensor(
+                    navigation_inputs["pixel_values_videos"], "pixel_values_videos"
+                ),
+                video_grid_thw=self._navigation_tensor(navigation_inputs["video_grid_thw"], "video_grid_thw"),
+                query_offsets=query_offsets,
+                attention_mask=navigation_attention_mask,
+                plan_times=self._navigation_tensor(navigation_inputs["plan_times"], "plan_times"),
+            )
+            reasoner_hidden = navigation_output["reasoner_hidden_states"][navigation_output["reasoner_attention_mask"]]
+            if reasoner_hidden.shape != (text_len, self.hidden_size):
+                raise ValueError(
+                    "Unpadded navigation hidden states must align with packed text: "
+                    f"got {tuple(reasoner_hidden.shape)}, expected {(text_len, self.hidden_size)}."
+                )
+            packed_sequence = reasoner_hidden.new_zeros((packed_seq.sequence_length, self.hidden_size))
+            packed_sequence[packed_seq.text_indexes] = reasoner_hidden
+            target_dtype = reasoner_hidden.dtype
+        else:
+            packed_sequence, target_dtype = self._encode_text(packed_seq)  # packed_sequence: [N_total,hidden_size]
 
         # encode vision tokens
         original_latent_shapes: List[Tuple[int, int, int]] | None = None
@@ -1221,6 +1539,8 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             self._decode_sound(packed_seq, last_hidden_state, output_dict)
 
         output_dict.update(last_hidden_state=last_hidden_state)
+        if navigation_output is not None:
+            output_dict.update({f"navigation_{key}": value for key, value in navigation_output.items()})
         for lbl_metadata_key, lbl_metadata_value in lbl_metadata.items():
             output_dict.update({f"lbl_metadata_{lbl_metadata_key}": lbl_metadata_value})
         if self.predict_text_tokens:

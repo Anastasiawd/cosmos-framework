@@ -297,6 +297,23 @@ class BackboneConfig(BaseModel):
     )
 
 
+class NavigationConditioningConfig(BaseModel):
+    """Four-query trajectory conditioning for the VLN slow-system recipe."""
+
+    model_config = _PYDANTIC_MODEL_CONFIG
+
+    enabled: bool = False
+    num_trajectory_tokens: int = 4
+    trajectory_dim: int = 4
+    plan_times: list[float] = Field(default_factory=lambda: [0.8, 1.6, 2.4, 3.2])
+    time_fourier_frequencies: int = 8
+    trajectory_loss_weight: float = 5.0
+    ranking_loss_weight: float = 1.0
+    ranking_margin: float = 0.05
+    trajectory_mean: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0])
+    trajectory_std: list[float] = Field(default_factory=lambda: [1.0, 1.0, 1.0, 1.0])
+
+
 class ModelConfig(BaseModel):
     """Top-level model knobs.
 
@@ -357,8 +374,7 @@ class ModelConfig(BaseModel):
     lora_rank: int = Field(
         default=16,
         description=(
-            "LoRA rank `r`. Adapter shape is (rank × hidden_dim) per target "
-            "module. Standard values are 4, 8, 16, 32."
+            "LoRA rank `r`. Adapter shape is (rank × hidden_dim) per target module. Standard values are 4, 8, 16, 32."
         ),
     )
     lora_alpha: int = Field(
@@ -379,11 +395,10 @@ class ModelConfig(BaseModel):
     ema: EMAConfig = Field(default_factory=EMAConfig)
     parallelism: ParallelismConfig = Field(default_factory=ParallelismConfig)
     compile: CompileConfig = Field(default_factory=CompileConfig)
-    activation_checkpointing: ActivationCheckpointingConfig = Field(
-        default_factory=ActivationCheckpointingConfig
-    )
+    activation_checkpointing: ActivationCheckpointingConfig = Field(default_factory=ActivationCheckpointingConfig)
     tokenizer: ModelTokenizerConfig = Field(default_factory=ModelTokenizerConfig)
     backbone: BackboneConfig = Field(default_factory=BackboneConfig)
+    navigation: NavigationConditioningConfig = Field(default_factory=NavigationConditioningConfig)
 
 
 # ---------------------------------------------------------------- optimizer
@@ -473,15 +488,12 @@ class SchedulerConfig(BaseModel):
     )
     f_start: list[float] = Field(
         default_factory=lambda: [1.0e-6],
-        description=(
-            "Initial LR multiplier at step 0, before warmup ramps up."
-        ),
+        description=("Initial LR multiplier at step 0, before warmup ramps up."),
     )
     verbosity_interval: int = Field(
         default=0,
         description=(
-            "How often the scheduler logs the current LR (in optimizer "
-            "steps). 0 = silent. VFM only — skipped on VLM."
+            "How often the scheduler logs the current LR (in optimizer steps). 0 = silent. VFM only — skipped on VLM."
         ),
     )
     warm_up_steps: list[int] = Field(
@@ -533,8 +545,7 @@ class GradClipCallback(BaseModel):
     clip_norm: float = Field(
         default=1.0,
         description=(
-            "Maximum global L2 norm of the gradient. Steps with a larger "
-            "norm are rescaled so ||grad|| ≤ clip_norm."
+            "Maximum global L2 norm of the gradient. Steps with a larger norm are rescaled so ||grad|| ≤ clip_norm."
         ),
     )
     force_finite: bool = Field(
@@ -547,16 +558,50 @@ class GradClipCallback(BaseModel):
     )
 
 
+class EveryNDrawSampleCallback(BaseModel):
+    """Online-sampling knobs for the regular / EMA ``EveryNDrawSample`` callbacks.
+
+    Lands at ``trainer.callbacks.every_n_sample_reg.*`` /
+    ``trainer.callbacks.every_n_sample_ema.*``. W&B artifacts appear under
+    the callback-name prefixes (``every_n_sample_reg/reg_video_sample``,
+    ``every_n_sample_ema/ema_video_sample``).
+    """
+
+    model_config = _PYDANTIC_MODEL_CONFIG
+
+    every_n: int = Field(
+        default=1000,
+        description="Sample every N optimizer steps.",
+    )
+    n_viz_sample: int = Field(
+        default=1,
+        description="Number of samples rendered in the W&B grid per draw.",
+    )
+    n_sample_to_save: int = Field(
+        default=1,
+        description="Number of samples saved per draw (min with data-parallel instances).",
+    )
+    guidance: list[float] = Field(
+        default_factory=lambda: [1.0],
+        description="CFG guidance scales used for the drawn samples.",
+    )
+    save_s3: bool = Field(
+        default=False,
+        description="Write sample metadata/media to S3; disable for local or W&B-only runs.",
+    )
+
+
 class TrainerCallbacksConfig(BaseModel):
-    """Only the two callbacks the schema currently surfaces. The full
-    callbacks dict (norm_monitor, mfu, heart_beat, …) stays in the
-    experiment Python.
+    """The callbacks the schema surfaces. The full callbacks dict
+    (norm_monitor, mfu, heart_beat, …) stays in the experiment Python.
     """
 
     model_config = _PYDANTIC_MODEL_CONFIG
 
     compile_tokenizer: CompileTokenizerCallback = Field(default_factory=CompileTokenizerCallback)
     grad_clip: GradClipCallback = Field(default_factory=GradClipCallback)
+    every_n_sample_reg: EveryNDrawSampleCallback = Field(default_factory=EveryNDrawSampleCallback)
+    every_n_sample_ema: EveryNDrawSampleCallback = Field(default_factory=EveryNDrawSampleCallback)
 
 
 class TrainerConfig(BaseModel):
@@ -567,8 +612,7 @@ class TrainerConfig(BaseModel):
     distributed_parallelism: str = Field(
         default="fsdp",
         description=(
-            "Distributed strategy. 'fsdp' (the only supported value today) "
-            "routes through cosmos's FSDP wrapper."
+            "Distributed strategy. 'fsdp' (the only supported value today) routes through cosmos's FSDP wrapper."
         ),
     )
     grad_accum_iter: int = Field(
@@ -658,10 +702,7 @@ class DataloaderTrainConfig(BaseModel):
     )
     seed: int = Field(
         default=42,
-        description=(
-            "Dataloader RNG seed. Skipped on VLM (CosmosDataLoader has "
-            "no seed ctor kwarg there)."
-        ),
+        description=("Dataloader RNG seed. Skipped on VLM (CosmosDataLoader has no seed ctor kwarg there)."),
     )
 
 
@@ -746,8 +787,7 @@ def load_experiment_from_toml(
         base_config_path = TASK_TO_BASE_CONFIG[task]
     except KeyError as e:
         raise ValueError(
-            f"{toml_path}: [job].task={task!r} is not supported. "
-            f"Valid values: {sorted(TASK_TO_BASE_CONFIG)}"
+            f"{toml_path}: [job].task={task!r} is not supported. Valid values: {sorted(TASK_TO_BASE_CONFIG)}"
         ) from e
 
     overrides = build_hydra_overrides(raw)
@@ -759,16 +799,20 @@ def load_experiment_from_toml(
             if not o or o == "--":
                 continue
             if "=" not in o:
-                raise ValueError(
-                    f"extra override {o!r} must be Hydra dotted-path syntax "
-                    f"(e.g. 'optimizer.lr=1e-5')."
-                )
+                raise ValueError(f"extra override {o!r} must be Hydra dotted-path syntax (e.g. 'optimizer.lr=1e-5').")
             overrides.append(o)
 
     # Import lazily so this module stays cheap to import in non-training contexts.
     from cosmos_framework.utils.config import load_config
 
     config = load_config(base_config_path, overrides)
+
+    # Hydra treats dots in override paths as nested keys, while optimizer
+    # multiplier patterns intentionally use dotted parameter names such as
+    # ``language_model.model.layers``.  Restore this validated TOML mapping as
+    # a literal dictionary after composition so the optimizer sees the exact
+    # substring patterns supplied by the recipe.
+    config.optimizer.lr_multipliers = dict(cfg.optimizer.lr_multipliers)
 
     # Inject [custom] verbatim after Hydra resolution. Kept off the base config
     # schema so the framework-owned hydra configs stay untouched; lands as a
