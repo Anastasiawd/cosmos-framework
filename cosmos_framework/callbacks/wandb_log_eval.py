@@ -77,19 +77,36 @@ class WandbCallback(Callback):
         loss: torch.Tensor,
         iteration: int = 0,
     ) -> None:
+        dataset_name = data_batch.get("dataset_name", "default")
+
+        # Packed generator batches repeat the same dataset name for every sample.
+        # A single aggregate loss cannot be attributed to multiple datasets.
+        batch_size = None
+        if isinstance(dataset_name, list):
+            if not dataset_name or len(set(dataset_name)) != 1:
+                raise ValueError("Validation batch must contain exactly one distinct dataset_name")
+            batch_size = len(dataset_name)
+            dataset_name = dataset_name[0]
+
+        urls = data_batch.get("__url__")
+        keys = data_batch.get("__key__")
+        if isinstance(urls, str):
+            urls = [urls]
+        if isinstance(keys, str):
+            keys = [keys]
+        if batch_size is None:
+            batch_size = max(len(urls) if urls is not None else 0, len(keys) if keys is not None else 0, 1)
+        urls = [""] * batch_size if urls is None else urls
+        keys = [""] * batch_size if keys is None else keys
+        if len(urls) != batch_size or len(keys) != batch_size:
+            raise ValueError("Validation __url__ and __key__ must match the batch size")
+
         if torch.isnan(loss) or torch.isinf(loss):
             log.critical(
                 f"Unstable val loss {loss} at iteration {iteration}",
                 rank0_only=False,
             )
             self.unstable_count += 1
-
-        dataset_name = data_batch.get("dataset_name", "default")
-
-        # Handle case where dataset_name gets batched into a list
-        if isinstance(dataset_name, list):
-            assert len(dataset_name) == 1, "dataset_name should be a list of 1"
-            dataset_name = dataset_name[0]
 
         if dataset_name not in self.final_loss_log_per_dataset:
             self.final_loss_log_per_dataset[dataset_name] = _LossRecord()
@@ -99,7 +116,7 @@ class WandbCallback(Callback):
         self.final_loss_log.loss += loss.detach().float()
         self.final_loss_log.iter_count += 1
 
-        self.url_key_list.append(f"{data_batch.get('__url__', [''])[0]}, {data_batch.get('__key__', [''])[0]}")
+        self.url_key_list.extend(f"{url}, {key}" for url, key in zip(urls, keys, strict=True))
 
     def on_validation_end(self, model: ImaginaireModel, iteration: int = 0) -> None:
         avg_final_loss = self.final_loss_log.get_stat()

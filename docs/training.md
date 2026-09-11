@@ -117,12 +117,40 @@ RGB is intentional for the first training stage: it matches the pretrained
 three-channel SigLIP2/Wan pathways. Depth remains available in InternData for
 a later separately encoded ablation; it is not packed as a fourth channel.
 
+The supervision source is the individual RGB JPEGs under
+`videos/chunk-*/observation.images.rgb/`, not encoded video files. Source RGBs
+are sampled at stride 3 (30 FPS to 10 Hz). Window starts advance by 15 source
+frames, with one additional final start when needed:
+`3 * floor((N - 1) / 3) - 96`. This final start stays on the same 10 Hz grid,
+is not duplicated, and never pads future frames. Across one complete window
+permutation, every 10 Hz frame of each eligible episode is observed; all except
+the initial clean frame also appear as future supervision. This does not mean
+all source 30 FPS frames are used, nor that one forward pass sees a full route.
+The four waypoint times and the 33-frame per-window shape remain unchanged.
+
+Each window uses its episode's **`sum_instruction` only**. Missing/blank summaries
+are excluded; neither revised nor original sub-instructions are a fallback.
+Episodes shorter than 97 source RGB frames are also excluded. The builder emits
+`internnav_episodes.sum_only_full_coverage.parquet`, its `.stats.json`, and an
+`.excluded.jsonl` report with episode IDs and reasons. Missing-summary and short
+counts can overlap; `excluded_episodes` counts their union. Existing outputs are
+never overwritten. Both loader splits and the paired launcher's normalization
+statistics default to these new files. Set `VLN_MANIFEST_PATH` (and optionally
+`VLN_STATS_PATH`) to use a different newly built manifest.
+
+The loader rejects legacy manifests without the v2 sum-only/full-coverage policy.
+Use a **fresh run/output name** when migrating: legacy checkpoint dataloader
+cursors refer to a different window permutation. Position-stateful resume is
+only valid with the same manifest, seed, rank/worker topology and window policy.
+The rank/worker disjointness and resume-cursor tests run on CPU; they do not
+replace an eight-GPU model/backward/checkpoint smoke test.
+
 ```shell
 export DATASET_PATH=$HOME/dataset/InternData
 
 # Audits FPS/poses/instructions, enforces strict future windows, creates a
 # scene-disjoint 98/2 train/validation split, and computes trajectory stats.
-uv run python tools/build_internnav_manifest.py "$DATASET_PATH"
+uv run python tools/build_internnav_manifest.py "$DATASET_PATH" --workers 8
 
 # Prepare Cosmos3-Edge DCP + Wan2.2 VAE as in the standard Edge recipe, then:
 export BASE_CHECKPOINT_PATH=/path/to/Cosmos3-Edge-DCP
@@ -161,9 +189,11 @@ peak memory on every GPU, and the expected FSDP optimizer groups at effective
 LRs `1e-4`, `1e-5`, and `2e-6`; optimizer construction logs every `(LR, WD)`
 group and its tensor/element count. Gate 3 passes only when the log reports a
 strict same-job restore of `model`, `optim`, `scheduler`, and `trainer`, then
-reaches steps 3-4 without missing trajectory or EMA keys. InternNav does not
-promise position-stateful iterable-dataloader resume; that optional checkpoint
-component may be absent and is not part of this gate.
+reaches steps 3-4 without missing trajectory or EMA keys. The current InternNav
+recipe also checkpoints consumed per-worker window cursors. Verify that its
+`dataloader` component is restored before workers start; otherwise traversal
+restarts rather than resuming at the next unseen window. Keep the manifest and
+rank/worker topology unchanged for this check.
 `keys_to_skip_loading` applies only to the initial warm start, not same-job
 resume.
 
@@ -180,7 +210,7 @@ path, and `2e-6` for the
 lightly tuned reasoner path. The video CFM term has weight 10, trajectory
 Smooth-L1 weight 5, and per-sample shuffled-prompt hinge ranking weight 1 with
 margin 0.05. The launcher reads normalization values from the generated
-`internnav_episodes.stats.json`.
+`internnav_episodes.sum_only_full_coverage.stats.json`.
 
 The 4×H200 batch-8 smoke test at generator LR `5e-5` reported global pre-clip
 norms 300 and 302 against the `0.5` threshold, so the production default is

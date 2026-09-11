@@ -6,6 +6,29 @@
 .cuda-name
 *.env
 
+# HAVANA local artifacts (including venv-site.tar).
+/checkpoints/
+/weights/
+/vln_weights/
+/runs/
+/.runtime/
+wandb/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.distcp
+*.npy
+*.npz
+*.tar
+*.tar.*
+*.zip
+*.mp4
+*.parquet
+.env
+.env.*
+!*.env.example
+
 # Default targets for docs/training.md Step 1 (data + VAE download) and
 # Step 2 (DCP conversion). Multi-GB; not for tracking.
 /examples/data/

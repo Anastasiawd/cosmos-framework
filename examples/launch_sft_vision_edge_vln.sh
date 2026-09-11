@@ -15,11 +15,15 @@ TOML_FILE="examples/toml/sft_config/vision_sft_edge_vln.toml"
 : "${BASE_CHECKPOINT_PATH:=examples/checkpoints/Cosmos3-Edge}"
 : "${NPROC_PER_NODE:=4}"
 
-MANIFEST_PATH="$DATASET_PATH/internnav_episodes.parquet"
-STATS_PATH="$DATASET_PATH/internnav_episodes.stats.json"
+MANIFEST_PATH="${VLN_MANIFEST_PATH:-$DATASET_PATH/internnav_episodes.sum_only_full_coverage.parquet}"
+STATS_PATH="${VLN_STATS_PATH:-${MANIFEST_PATH%.parquet}.stats.json}"
 EXTRA_DATASET_CHECK='[[ -f "$MANIFEST_PATH" ]] || { echo "ERROR: missing $MANIFEST_PATH; run: uv run python tools/build_internnav_manifest.py $DATASET_PATH" >&2; exit 1; }; [[ -f "$STATS_PATH" ]] || { echo "ERROR: missing $STATS_PATH" >&2; exit 1; }'
 
 [[ ${TAIL_OVERRIDES+x} ]] || TAIL_OVERRIDES=()
+TAIL_OVERRIDES+=(
+    "dataloader_train.dataloader.datasets.navigation.dataset.manifest_path=${MANIFEST_PATH}"
+    "dataloader_val.dataloader.datasets.navigation.dataset.manifest_path=${MANIFEST_PATH}"
+)
 if [[ -f "$STATS_PATH" ]]; then
     mapfile -t NAV_STATS_OVERRIDES < <(
         python - "$STATS_PATH" <<'PY'

@@ -10,7 +10,10 @@ from hydra.core.config_store import ConfigStore
 from cosmos_framework.callbacks.cosmos_dataloader_state import CosmosDataLoaderStateCallback
 from cosmos_framework.configs.base.experiment.sft.vision_sft_edge import vision_sft_edge
 from cosmos_framework.data.generator.joint_dataloader import PackingDataLoader, RankPartitionedDataLoader
-from cosmos_framework.data.generator.local_datasets.internnav_vln_dataset import get_internnav_vln_dataset
+from cosmos_framework.data.generator.local_datasets.internnav_vln_dataset import (
+    MANIFEST_FILENAME,
+    get_internnav_vln_dataset,
+)
 from cosmos_framework.utils.lazy_config import LazyCall as L
 
 cs = ConfigStore.instance()
@@ -105,7 +108,7 @@ vision_sft_edge_vln["checkpoint"].update(
 
 def _dataset(split: str):
     return L(get_internnav_vln_dataset)(
-        manifest_path="${oc.env:DATASET_PATH}/internnav_episodes.parquet",
+        manifest_path=f"${{oc.env:DATASET_PATH}}/{MANIFEST_FILENAME}",
         tokenizer_config="${model.config.vlm_config.tokenizer}",
         split=split,
         seed=42,

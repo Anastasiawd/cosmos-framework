@@ -25,25 +25,57 @@ from cosmos_framework.utils.lazy_config import instantiate as lazy_instantiate
 
 SOURCE_FPS = 30.0
 GENERATOR_FPS = 10.0
+FRAME_STRIDE = 3
 FUTURE_SOURCE_SPAN = 96
 WINDOW_STRIDE = 15
 HISTORY_OFFSETS = (-60, -45, -30, -15, 0)
-GENERATOR_OFFSETS = tuple(range(0, FUTURE_SOURCE_SPAN + 1, 3))
+GENERATOR_OFFSETS = tuple(range(0, FUTURE_SOURCE_SPAN + 1, FRAME_STRIDE))
 TRAJECTORY_OFFSETS = (24, 48, 72, 96)
 NUM_TRAJECTORY_TOKENS = len(TRAJECTORY_OFFSETS)
 TARGET_HEIGHT = 256
 TARGET_WIDTH = 448
 INFINITE_DATASET_LENGTH = 10**12
+MANIFEST_FILENAME = "internnav_episodes.sum_only_full_coverage.parquet"
+MANIFEST_METADATA = {
+    b"internnav_manifest_version": b"2",
+    b"instruction_policy": b"sum_only",
+    b"window_policy": b"rgb_10hz_full_coverage_v1",
+}
+
+
+def _last_window_start(num_frames: int, stride: int) -> int:
+    if stride <= 0 or stride % FRAME_STRIDE or stride > FUTURE_SOURCE_SPAN:
+        raise ValueError(f"Window stride must be a multiple of {FRAME_STRIDE} in [3, 96], got {stride}.")
+    # Stay on the episode-wide 10 Hz grid, including when N-1 is not divisible
+    # by three. At most two unsampled source frames remain after this grid.
+    return ((num_frames - 1) // FRAME_STRIDE) * FRAME_STRIDE - FUTURE_SOURCE_SPAN
 
 
 def strict_window_count(num_frames: int, stride: int = WINDOW_STRIDE) -> int:
-    """Return starts ``t=0,stride,...`` satisfying the strict ``t+96 < N`` rule."""
+    """Count regular starts plus a unique, 10 Hz-aligned final full window."""
 
-    if stride <= 0:
-        raise ValueError(f"Window stride must be positive, got {stride}.")
-    if num_frames <= FUTURE_SOURCE_SPAN:
+    last_start = _last_window_start(num_frames, stride)
+    if last_start < 0:
         return 0
-    return (num_frames - FUTURE_SOURCE_SPAN - 1) // stride + 1
+    regular_steps, remainder = divmod(last_start, stride)
+    return regular_steps + 1 + int(remainder != 0)
+
+
+def strict_window_start(num_frames: int, window_index: int, stride: int = WINDOW_STRIDE) -> int:
+    """Map a local window ID to its start without materializing every window."""
+
+    count = strict_window_count(num_frames, stride)
+    if not 0 <= window_index < count:
+        raise IndexError(f"Window index {window_index} outside [0, {count}) for {num_frames} frames.")
+    return min(window_index * stride, _last_window_start(num_frames, stride))
+
+
+def strict_window_starts(num_frames: int, stride: int = WINDOW_STRIDE) -> tuple[int, ...]:
+    """All starts used by both manifest statistics and the runtime dataloader."""
+
+    return tuple(
+        strict_window_start(num_frames, index, stride) for index in range(strict_window_count(num_frames, stride))
+    )
 
 
 def history_frame_indexes(t: int) -> tuple[int, ...]:
@@ -57,6 +89,8 @@ def history_frame_indexes(t: int) -> tuple[int, ...]:
 def generator_frame_indexes(t: int, num_frames: int) -> tuple[int, ...]:
     """Return ``[I_t, I_{t+3}, ..., I_{t+96}]`` without tail padding."""
 
+    if t < 0:
+        raise ValueError(f"Window start must be non-negative, got {t}.")
     indexes = tuple(t + offset for offset in GENERATOR_OFFSETS)
     if indexes[-1] >= num_frames:
         raise ValueError(f"Future frames cannot be padded: t+96={indexes[-1]} must be < N={num_frames}.")
@@ -99,19 +133,14 @@ def egocentric_se2_waypoints(poses: np.ndarray, t: int) -> np.ndarray:
 
 
 def select_full_route_instruction(episode: dict[str, Any]) -> str:
-    """Select the full-route summary, with revised sub-instructions as fallback."""
+    """Select a nonempty route summary; never fall back to sub-instructions."""
 
     tasks = episode.get("tasks", [])
     for item in reversed(tasks):
         instruction = item.get("sum_instruction")
         if isinstance(instruction, str) and instruction.strip():
             return instruction.strip()
-    fallbacks = [
-        item.get("revised_sub_instruction") or item.get("sub_instruction")
-        for item in tasks
-        if item.get("revised_sub_instruction") or item.get("sub_instruction")
-    ]
-    return " ".join(str(text).strip() for text in fallbacks if str(text).strip())
+    return ""
 
 
 def _resize_and_center_crop(image: Image.Image) -> Image.Image:
@@ -130,7 +159,7 @@ class InternNavVLNDataset(torch.utils.data.IterableDataset):
 
     The manifest contains one row per eligible episode rather than one row per
     window.  Flat window IDs are mapped through cumulative counts, keeping the
-    800k-window corpus compact while retaining deterministic shuffling.
+    window corpus compact while retaining deterministic shuffling.
     """
 
     def __init__(
@@ -146,12 +175,30 @@ class InternNavVLNDataset(torch.utils.data.IterableDataset):
         if split not in {"train", "val"}:
             raise ValueError(f"split must be 'train' or 'val', got {split!r}.")
         table = pq.read_table(manifest_path)
+        metadata = table.schema.metadata or {}
+        if any(metadata.get(key) != value for key, value in MANIFEST_METADATA.items()):
+            raise ValueError(
+                f"{manifest_path} is not a sum-only/full-coverage v2 manifest. "
+                f"Rebuild with tools/build_internnav_manifest.py and use {MANIFEST_FILENAME}; "
+                "keep the old manifest/checkpoints separate."
+            )
         records = [record for record in table.to_pylist() if record["split"] == split]
         if not records:
             raise ValueError(f"No {split!r} episodes found in {manifest_path}.")
 
         self.records = records
         self.window_counts = [strict_window_count(int(record["num_frames"])) for record in records]
+        for record, count in zip(records, self.window_counts, strict=True):
+            if (
+                record.get("instruction_source") != "sum_instruction"
+                or not isinstance(record.get("instruction"), str)
+                or not record["instruction"].strip()
+                or count == 0
+                or record.get("num_windows") != count
+            ):
+                raise ValueError(
+                    f"Invalid sum-only/full-coverage manifest row: {record['scene']}/{record['episode_index']}."
+                )
         self.cumulative_windows = np.cumsum(self.window_counts, dtype=np.int64)
         available_windows = int(self.cumulative_windows[-1])
         if overfit_num_windows is not None and overfit_num_windows <= 0:
@@ -197,10 +244,12 @@ class InternNavVLNDataset(torch.utils.data.IterableDataset):
         return INFINITE_DATASET_LENGTH
 
     def _flat_window(self, flat_index: int) -> tuple[int, int]:
+        if not 0 <= flat_index < self.total_windows:
+            raise IndexError(f"Flat window index {flat_index} outside [0, {self.total_windows}).")
         record_index = bisect.bisect_right(self.cumulative_windows, flat_index)
         previous = 0 if record_index == 0 else int(self.cumulative_windows[record_index - 1])
         local_window = flat_index - previous
-        return record_index, local_window * WINDOW_STRIDE
+        return record_index, strict_window_start(int(self.records[record_index]["num_frames"]), local_window)
 
     @staticmethod
     def _episode_stem(episode_index: int) -> str:
