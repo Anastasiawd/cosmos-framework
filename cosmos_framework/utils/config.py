@@ -17,12 +17,14 @@ from loguru import logger as logging
 
 from cosmos_framework.utils.flags import TRAINING
 
-try:
-    from megatron.core import ModelParallelConfig
+USE_MEGATRON = False
+if TRAINING:
+    try:
+        from megatron.core import ModelParallelConfig
 
-    USE_MEGATRON = True
-except ImportError:
-    USE_MEGATRON = False
+        USE_MEGATRON = True
+    except ImportError:
+        pass
 
 from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.utils.lazy_config import LazyDict
