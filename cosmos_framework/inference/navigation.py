@@ -188,14 +188,16 @@ def imagine_navigation(
     video[0, :, 0] = torch.from_numpy(current).permute(2, 0, 1).to(device)
     batch.update(
         {
-            "video": video,
+            # Official variable-shape batches are lists of [1,C,T,H,W] tensors.
+            # A bare uint8 batch would cast normalized float items back to uint8.
+            "video": [video],
             "ai_caption": [instruction],
             "fps": torch.tensor([30.0], device=device),
             "conditioning_fps": torch.tensor([float(fps)], device=device),
             "num_multiplier": torch.tensor([3], device=device),
             "num_frames": torch.tensor([num_frames], device=device),
             "padding_mask": torch.zeros((1, 1, 256, 256), device=device),
-            "image_size": torch.tensor([[256, 256, 256, 256]], device=device),
+            "image_size": [torch.tensor([[256, 256, 256, 256]], dtype=torch.float32, device=device)],
             "sequence_plan": [SequencePlan(has_text=True, has_vision=True, condition_frame_indexes_vision=[0])],
         }
     )
