@@ -63,14 +63,15 @@ CAPTION_TYPES = list(CAPTION_TYPES_AND_WEIGHTS.keys())
 CAPTION_WEIGHTS = list(CAPTION_TYPES_AND_WEIGHTS.values())
 
 
-def _select_caption(t2w_window: dict) -> tuple[str, str, bool] | None:
+def _select_caption(t2w_window: dict, media_fields: dict | None = None) -> tuple[str, str, bool] | None:
     """Pick a window's caption: ``(caption_key, caption_text, used_structured_json)``.
 
     Priority: ``caption_json`` (structured — the default training target) →
     ``qwen3_32b_rewrite-dense`` → ``caption`` (dense backup) → a weighted-random
     ``CAPTION_TYPES`` style.  A structured-JSON caption (a dict, or a value under
     ``caption_json``) is serialised verbatim so the training prompt is byte-identical
-    to the inference prompt; it must NOT receive the dense prose period-normalisation,
+    to the inference prompt. If supplied, media_fields describe the sampled crop.
+    Structured captions must NOT receive the dense prose period-normalisation,
     which would append a stray ``.`` after the closing ``}``.  Returns ``None`` when
     the window has no known caption key.
     """
@@ -88,7 +89,16 @@ def _select_caption(t2w_window: dict) -> tuple[str, str, bool] | None:
         caption_key = random.choices(available_types, weights=available_weights, k=1)[0]
 
     raw = t2w_window[caption_key]
+    if media_fields is not None and caption_key == CAPTION_JSON_KEY and isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            raw = parsed
     if isinstance(raw, dict):
+        if media_fields is not None:
+            raw = {**raw, **media_fields}
         return caption_key, caption_json_to_prompt(raw), True
     if caption_key == CAPTION_JSON_KEY:
         return caption_key, str(raw).strip(), True
@@ -119,7 +129,7 @@ class SFTDataset(torch.utils.data.IterableDataset):
         conditioning_config: dict[int, float] | None = None,
         temporal_compression_factor: int = 4,
     ):
-        assert temporal_interval_mode in ("force_one", "max_30fps", "entire_chunk"), (
+        assert temporal_interval_mode in ("force_one", "max_30fps", "entire_chunk", "manifest"), (
             f"Unknown temporal_interval_mode={temporal_interval_mode!r}"
         )
         assert frame_selection_mode in ("center", "first", "random"), (
@@ -218,7 +228,8 @@ class SFTDataset(torch.utils.data.IterableDataset):
                 start_frame = window_start
                 end_frame = actual_end
             else:
-                if frames_in_window < self.num_video_frames:
+                use_manifest_stride = self.temporal_interval_mode == "manifest"
+                if frames_in_window <= 0 or (not use_manifest_stride and frames_in_window < self.num_video_frames):
                     log.warning(
                         f"Not enough frames in window: {metadata['uuid']}, "
                         f"frames_in_window: {frames_in_window}, required: {self.num_video_frames}"
@@ -226,7 +237,16 @@ class SFTDataset(torch.utils.data.IterableDataset):
                     return None
 
                 # Compute temporal interval
-                if self.temporal_interval_mode == "force_one":
+                frames_to_sample = self.num_video_frames
+                if use_manifest_stride:
+                    temporal_interval = t2w_window["temporal_interval"]
+                    if not isinstance(temporal_interval, int) or temporal_interval < 1:
+                        raise ValueError(f"Invalid temporal_interval {temporal_interval!r} for {metadata['uuid']}")
+                    available = 1 + (frames_in_window - 1) // temporal_interval
+                    frames_to_sample = min(frames_to_sample, available)
+                    factor = self.temporal_compression_factor
+                    frames_to_sample = 1 + (frames_to_sample - 1) // factor * factor
+                elif self.temporal_interval_mode == "force_one":
                     temporal_interval = 1
                 elif self.temporal_interval_mode == "max_30fps":
                     temporal_interval = max(1, int(original_fps / 30.0))
@@ -236,7 +256,7 @@ class SFTDataset(torch.utils.data.IterableDataset):
                 else:
                     raise ValueError(f"Unknown temporal_interval_mode: {self.temporal_interval_mode}")
 
-                num_frames_before_downsample = (self.num_video_frames - 1) * temporal_interval + 1
+                num_frames_before_downsample = (frames_to_sample - 1) * temporal_interval + 1
                 if self.frame_selection_mode == "first":
                     start_frame = window_start
                 elif self.frame_selection_mode == "center":
@@ -284,7 +304,24 @@ class SFTDataset(torch.utils.data.IterableDataset):
         # image_size: [target_h, target_w, orig_h, orig_w] in pixel space, for the model to crop the video
         image_size = torch.tensor([target_h, target_w, target_h, target_w], dtype=torch.float32)
 
-        selected = _select_caption(t2w_window)
+        num_decoded_frames = video.shape[1]
+        cond_fps = fps if self.conditioning_fps < 0 else self.conditioning_fps
+        if self.conditioning_fps_noise_std > 0:
+            noise_factor = np.exp(np.random.randn() * self.conditioning_fps_noise_std)
+            cond_fps = cond_fps * noise_factor
+
+        # The manifest describes the parent window. Match the structured inference
+        # prompt to the actual crop without modifying the shared window metadata.
+        media_fields = None
+        if self.temporal_interval_mode == "manifest" and self.num_video_frames > 0:
+            duration_seconds = int(num_decoded_frames / cond_fps) if cond_fps > 0 else 0
+            media_fields = {
+                "resolution": {"H": target_h, "W": target_w},
+                "aspect_ratio": metadata["aspect_ratio"],
+                "duration": f"{duration_seconds}s",
+                "fps": float(cond_fps),
+            }
+        selected = _select_caption(t2w_window, media_fields)
         if selected is None:
             log.warning(
                 f"No known caption key found in t2w_window for sample {metadata['uuid']}. "
@@ -292,12 +329,6 @@ class SFTDataset(torch.utils.data.IterableDataset):
             )
             return None
         caption_key, caption, used_structured_json = selected
-
-        num_decoded_frames = video.shape[1]
-        cond_fps = fps if self.conditioning_fps < 0 else self.conditioning_fps
-        if self.conditioning_fps_noise_std > 0:
-            noise_factor = np.exp(np.random.randn() * self.conditioning_fps_noise_std)
-            cond_fps = cond_fps * noise_factor
 
         if self.caption_suffix and not used_structured_json:
             caption = (caption + " " + self.caption_suffix).strip()
@@ -611,6 +642,10 @@ def get_sft_dataset(
             "force_one"    — always 1 (consecutive frames at original fps).
             "max_30fps"    — smallest interval that keeps effective fps <= 30.
             "entire_chunk" — spread num_video_frames evenly across the whole window.
+            "manifest" — use each window's temporal_interval and cap the sampled
+            clip at num_video_frames. Keep shorter clips at their sampled rate.
+            Structured caption media fields describe the crop. Use this with
+            instructions applicable to the selected crop (e.g. navigation goals).
         frame_selection_mode: Where to select frames within the window.
             "center" — center-crop temporally (default).
             "first"  — take the first num_video_frames from the window start.

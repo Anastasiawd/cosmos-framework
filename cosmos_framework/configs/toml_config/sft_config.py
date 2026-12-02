@@ -760,6 +760,12 @@ class DataloaderTrainConfig(BaseModel):
 
     model_config = _PYDANTIC_MODEL_CONFIG
 
+    i2v_probability: Optional[float] = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description="Indexed navigation SFT only. Probability of one RGB history frame; other windows use five.",
+    )
     max_samples_per_batch: Optional[int] = Field(
         default=None,
         description=(

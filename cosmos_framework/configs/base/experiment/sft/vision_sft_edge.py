@@ -45,6 +45,7 @@ from cosmos_framework.data.generator.joint_dataloader import (
     PackingDataLoader,
     RankPartitionedDataLoader,
 )
+from cosmos_framework.data.generator.local_datasets.navigation_coverage import NavigationCoverageLoader
 from cosmos_framework.data.generator.local_datasets.sft_dataset import get_sft_dataset
 from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.utils.lazy_config import LazyDict
@@ -292,6 +293,19 @@ vision_sft_edge = LazyDict(
 )
 
 
-for _item in [vision_sft_edge]:
+vision_sft_edge_navigation_coverage = copy.deepcopy(vision_sft_edge)
+vision_sft_edge_navigation_coverage.job.name = "navigation_edge_10fps_coverage"
+vision_sft_edge_navigation_coverage.dataloader_train = L(NavigationCoverageLoader)(
+    manifest="${oc.env:DATASET_PATH}/train/video_dataset_file.jsonl",
+    tokenizer_config="${model.config.vlm_config.tokenizer}",
+    grad_accum_iter="${trainer.grad_accum_iter}",
+    num_epochs="${trainer.num_epochs}",
+    seed="${trainer.seed}",
+    i2v_probability=0.5,
+    _recursive_=False,
+)
+
+
+for _item in [vision_sft_edge, vision_sft_edge_navigation_coverage]:
     _name = [k for k, v in globals().items() if v is _item][0]
     cs.store(group="experiment", package="_global_", name=_name, node=_item)

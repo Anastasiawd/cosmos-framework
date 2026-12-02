@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+# One pass over the indexed InternData + VLN-CE 10 FPS manifest, one data-parallel GPU.
+# NAVIGATION_SFT.md derives the epoch and cosine cycle length from the actual index for other allocations.
+[job]
+task = "vfm"
+experiment = "vision_sft_edge_navigation_coverage"
+project = "cosmos3"
+group = "sft"
+name = "navigation_edge_10fps_coverage"
+wandb_mode = "disabled"
+
+[dataloader_train]
+i2v_probability = 0.5        # Remaining 0.5 uses five observed frames (V2V). T2V is disabled.
+max_samples_per_batch = 1
+max_sequence_length = 45056
+
+[model]
+precision = "bfloat16"
+joint_attn_implementation = "two_way"
+
+[model.parallelism]
+data_parallel_shard_degree = -1
+data_parallel_replicate_degree = 1
+context_parallel_shard_degree = 1
+cfg_parallel_shard_degree = 1
+
+[model.activation_checkpointing]
+mode = "full"
+save_ops_regex = ["fmha"]
+preserve_rng_state = true
+determinism_check = "default"
+
+[model.tokenizer]
+vae_path = "${oc.env:WAN_VAE_PATH}"
+
+[optimizer]
+lr = 1e-4
+betas = [0.9, 0.95]
+eps = 1e-6
+weight_decay = 0
+fused = true
+
+[scheduler]
+cycle_lengths = [761405]
+warm_up_steps = [50]
+f_start = [0.0]
+f_max = [1.0]
+f_min = [0.0]
+
+[trainer]
+distributed_parallelism = "fsdp"
+num_epochs = 1
+steps_per_epoch = 761405
+max_iter = 761405
+grad_accum_iter = 2
+logging_iter = 1
+
+[trainer.callbacks.grad_clip]
+clip_norm = 0.1
+force_finite = true
+
+[checkpoint]
+load_path = "${oc.env:BASE_CHECKPOINT_PATH}"
+save_iter = 10000

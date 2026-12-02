@@ -1,9 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Tests for the SFT loader's caption selection / JSON-vs-dense normalization."""
+"""Tests for SFT caption selection and the media fields attached to video crops."""
 
 import json
+from types import SimpleNamespace
 
+import numpy as np
+import pytest
+
+from cosmos_framework.data.generator.local_datasets import sft_dataset
 from cosmos_framework.data.generator.local_datasets.sft_dataset import _select_caption
 from cosmos_framework.inference.structured_caption import CAPTION_JSON_KEY
 
@@ -53,3 +58,67 @@ def test_weighted_caption_types_fallback():
 
 def test_no_known_caption_key_returns_none():
     assert _select_caption({"start_frame": 0, "end_frame": 84}) is None
+
+
+@pytest.mark.parametrize(
+    ("source_fps", "source_frames", "stride", "prefix", "expected_frames"),
+    [(10, 146, 1, 1, 25), (30, 74, 3, 2, 25), (30, 72, 3, 2, 21)],
+)
+def test_manifest_crop_uses_source_stride_and_matches_caption(
+    monkeypatch, source_fps, source_frames, stride, prefix, expected_frames
+):
+    monkeypatch.setattr(sft_dataset, "lazy_instantiate", lambda _: SimpleNamespace(tokenizer=None))
+    monkeypatch.setattr(sft_dataset, "add_special_tokens", lambda tokenizer: (tokenizer, {}))
+    monkeypatch.setattr(sft_dataset.SFTDataset, "_tokenize_caption", lambda self, caption: ([1], caption))
+    monkeypatch.setattr(sft_dataset, "download_from_s3", lambda *args: b"video")
+    monkeypatch.setattr(sft_dataset, "get_video_metadata", lambda _: {"fps": source_fps, "total_frames": source_frames})
+    monkeypatch.setattr(sft_dataset.random, "randint", lambda low, high: high)
+
+    def decode(path, *, scale_hw, num_threads):
+        for frame_number in range(source_frames):
+            yield np.full((*scale_hw, 3), frame_number, dtype=np.uint8)
+
+    monkeypatch.setattr(sft_dataset, "ffmpeg_decode_video", decode)
+    dataset = sft_dataset.SFTDataset(
+        metadata=[],
+        num_video_frames=25,
+        resolution="256",
+        s3_credentials={},
+        temporal_interval_mode="manifest",
+        frame_selection_mode="random",
+        conditioning_fps=-1,
+        conditioning_config={prefix: 1.0},
+    )
+    dataset.s3_client = None
+    parent_caption = {"temporal_caption": "Go straight.", "duration": "14s", "fps": source_fps}
+    window = {
+        "start_frame": 0,
+        "end_frame": source_frames - 1,
+        "temporal_interval": stride,
+        "caption_json": parent_caption,
+    }
+    sample = dataset.process_one_sample(
+        {
+            "uuid": "route",
+            "vision_path": "route.mp4",
+            "width": 480,
+            "height": 272,
+            "aspect_ratio": "16,9",
+            "t2w_windows": [window],
+        }
+    )
+
+    assert sample is not None
+    start = source_frames - 1 - (expected_frames - 1) * stride
+    assert sample["video"].shape == (3, expected_frames, 192, 320)
+    assert sample["video"][0, :, 0, 0].tolist() == list(range(start, source_frames, stride))
+    assert sample["conditioning_fps"] == 10
+    assert sample["sequence_plan"].condition_frame_indexes_vision == list(range(prefix))
+    assert json.loads(sample["ai_caption"]) == {
+        "temporal_caption": "Go straight.",
+        "duration": "2s",
+        "fps": 10,
+        "resolution": {"H": 192, "W": 320},
+        "aspect_ratio": "16,9",
+    }
+    assert parent_caption["duration"] == "14s"
