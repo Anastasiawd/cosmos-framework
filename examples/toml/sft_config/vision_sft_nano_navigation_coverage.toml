@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+# One pass over 1,522,810 indexed windows on four GPUs.
+# The paired launcher derives the epoch length and learning-rate schedule from the index.
+[job]
+task = "vfm"
+experiment = "vision_sft_nano_navigation_coverage"
+project = "cosmos3"
+group = "sft"
+name = "navigation_nano_10fps_coverage"
+
+[dataloader_train]
+i2v_probability = 0.5
+max_samples_per_batch = 2
+max_sequence_length = 45056
+
+[model]
+precision = "bfloat16"
+
+[model.parallelism]
+data_parallel_shard_degree = -1
+data_parallel_replicate_degree = 1
+context_parallel_shard_degree = 1
+
+[model.activation_checkpointing]
+mode = "full"
+
+[model.tokenizer]
+vae_path = "${oc.env:WAN_VAE_PATH}"
+
+[optimizer]
+lr = 1e-4
+
+[scheduler]
+cycle_lengths = [23794]
+warm_up_steps = [50]
+
+[trainer]
+num_epochs = 1
+steps_per_epoch = 23794
+max_iter = 23794
+grad_accum_iter = 8
+
+[checkpoint]
+load_path = "${oc.env:BASE_CHECKPOINT_PATH}"
+save_iter = 200  # 640,000 window slots at global batch 64.

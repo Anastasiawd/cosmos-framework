@@ -128,6 +128,7 @@ class SFTDataset(torch.utils.data.IterableDataset):
         conditioning_fps_noise_std: float = 0.0,
         conditioning_config: dict[int, float] | None = None,
         temporal_compression_factor: int = 4,
+        preserve_source_resolution: bool = False,
     ):
         assert temporal_interval_mode in ("force_one", "max_30fps", "entire_chunk", "manifest"), (
             f"Unknown temporal_interval_mode={temporal_interval_mode!r}"
@@ -139,6 +140,7 @@ class SFTDataset(torch.utils.data.IterableDataset):
         self.metadata = metadata
         self.num_video_frames = num_video_frames
         self.resolution = resolution
+        self.preserve_source_resolution = preserve_source_resolution
         self.s3_credentials = s3_credentials
         self.temporal_interval_mode = temporal_interval_mode
         self.frame_selection_mode = frame_selection_mode
@@ -197,13 +199,6 @@ class SFTDataset(torch.utils.data.IterableDataset):
         window_start = t2w_window["start_frame"]
         window_end = t2w_window["end_frame"]
 
-        # Compute output resolution
-        input_w, input_h = metadata["width"], metadata["height"]
-        target_w, target_h = self.output_sizes[metadata["aspect_ratio"]]
-        resize_ratio = max(target_w / input_w, target_h / input_h)
-        resize_h, resize_w = (round(input_h * resize_ratio), round(input_w * resize_ratio))
-        crop_y, crop_x = (round((resize_h - target_h) / 2), round((resize_w - target_w) / 2))
-
         video_bytes = download_from_s3(self.s3_client, metadata["vision_path"])
         if video_bytes is None:
             log.warning(f"Failed to download video from S3: {metadata['vision_path']}")
@@ -217,6 +212,16 @@ class SFTDataset(torch.utils.data.IterableDataset):
             video_info = get_video_metadata(input_video_path)
             original_fps = video_info["fps"]
             total_frames = video_info["total_frames"]
+            if self.preserve_source_resolution:
+                target_w, target_h = video_info["width"], video_info["height"]
+                aspect_ratio = get_aspect_ratio(target_w, target_h)
+                scale_hw = None
+            else:
+                input_w, input_h = metadata["width"], metadata["height"]
+                aspect_ratio = metadata["aspect_ratio"]
+                target_w, target_h = self.output_sizes[aspect_ratio]
+                resize_ratio = max(target_w / input_w, target_h / input_h)
+                scale_hw = (round(input_h * resize_ratio), round(input_w * resize_ratio))
 
             # Constrain to the t2w window
             actual_end = min(window_end, total_frames - 1)
@@ -272,7 +277,12 @@ class SFTDataset(torch.utils.data.IterableDataset):
 
             video_chunk = []
             for idx, frame in enumerate(
-                ffmpeg_decode_video(input_video_path, scale_hw=(resize_h, resize_w), num_threads=2)
+                ffmpeg_decode_video(
+                    input_video_path,
+                    scale_hw=scale_hw,
+                    num_threads=2,
+                    source_hw=(target_h, target_w) if self.preserve_source_resolution else None,
+                )
             ):
                 if idx < start_frame:
                     continue
@@ -294,8 +304,11 @@ class SFTDataset(torch.utils.data.IterableDataset):
         # Truncate temporally to temporal_compression_factor * N + 1
         target_t = (video_chunk.shape[0] - 1) // self.temporal_compression_factor * self.temporal_compression_factor + 1
 
-        # Apply spatial center crop and temporal truncation
-        video_chunk = video_chunk[:target_t, crop_y : crop_y + target_h, crop_x : crop_x + target_w]  # [T,H,W,3]
+        video_chunk = video_chunk[:target_t]
+        if scale_hw is not None:
+            resize_h, resize_w = scale_hw
+            crop_y, crop_x = round((resize_h - target_h) / 2), round((resize_w - target_w) / 2)
+            video_chunk = video_chunk[:, crop_y : crop_y + target_h, crop_x : crop_x + target_w]
 
         # THWC -> CTHW
         video_chunk = np.transpose(video_chunk, (3, 0, 1, 2))  # [3,T,H,W]
@@ -312,15 +325,12 @@ class SFTDataset(torch.utils.data.IterableDataset):
 
         # The manifest describes the parent window. Match the structured inference
         # prompt to the actual crop without modifying the shared window metadata.
-        media_fields = None
+        media_fields = {"resolution": {"H": target_h, "W": target_w}, "aspect_ratio": aspect_ratio}
         if self.temporal_interval_mode == "manifest" and self.num_video_frames > 0:
             duration_seconds = int(num_decoded_frames / cond_fps) if cond_fps > 0 else 0
-            media_fields = {
-                "resolution": {"H": target_h, "W": target_w},
-                "aspect_ratio": metadata["aspect_ratio"],
-                "duration": f"{duration_seconds}s",
-                "fps": float(cond_fps),
-            }
+            media_fields.update(duration=f"{duration_seconds}s", fps=float(cond_fps))
+        elif not self.preserve_source_resolution:
+            media_fields = None
         selected = _select_caption(t2w_window, media_fields)
         if selected is None:
             log.warning(

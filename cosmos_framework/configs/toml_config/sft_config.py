@@ -760,6 +760,10 @@ class DataloaderTrainConfig(BaseModel):
 
     model_config = _PYDANTIC_MODEL_CONFIG
 
+    preserve_source_resolution: Optional[bool] = Field(
+        default=None,
+        description="Indexed navigation SFT. Decode each window at the source video's pixel dimensions.",
+    )
     i2v_probability: Optional[float] = Field(
         default=None,
         ge=0,

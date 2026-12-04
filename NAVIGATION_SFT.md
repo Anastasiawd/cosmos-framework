@@ -1,31 +1,57 @@
 # Cosmos3-Edge navigation fine-tuning
 
-Use `~/codes/cosmos-framework` for code and the training manifest. Store checkpoints under `/home_sairpro/csevolunt/dongzhih/checkpoints/cosmos3-edge-navi/`. The training sources are InternData and the R2R and RxR train splits from VLN-CE. Reserve OmniNavBench for zero-shot evaluation.
+Run these commands from the Cosmos Framework checkout. Store checkpoints under `/home_sairpro/csevolunt/dongzhih/checkpoints/cosmos3-edge-navi/`. The training sources are InternData and the R2R and RxR train splits from VLN-CE. Reserve OmniNavBench for zero-shot evaluation.
 
 For **one complete pass over every frame on the 10 FPS timeline**, run section 1 and then [section 7](#7-train-one-complete-10-fps-epoch) in the same Bash shell. Section 7 includes a three-recording preflight. Sections 2–5 describe the separate 500-update random-crop pilot. Both recipes train one checkpoint for image-to-video and video-to-video. Section 6 generates a 25-frame rollout including the supplied observations.
 
 ## 1. Select the workspace and existing assets
 
-The second checkout supplies the installed environment, prepared source manifest, original Cosmos3-Edge DCP, and Wan VAE. Use the original Edge weights for this run. The earlier three-scene pilot included OmniNavBench in its training manifest.
+The assets directory supplies the navigation videos, FFmpeg tools, original Cosmos3-Edge DCP and Wan VAE. Its copied virtual environment contains launchers that point to the old checkout. Use the training environment in this checkout’s `.venv`. If you need to build it, run `UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --all-extras --group=cu130-train` from the repo root for the CUDA 13.0 build. The CUDA 12.8 build uses `cu128-train`. [Training environment setup](docs/setup.md)
+
+Use the original Edge DCP for this experiment. The earlier three-scene pilot included OmniNavBench in its training manifest.
 
 ```bash
-cd ~/codes/cosmos-framework || cd /home/csevolunt/dongzhih/codes/cosmos-framework
-export COSMOS_ASSETS=/home_sairpro/csevolunt/dongzhih/cosmos_assets/
+export CODE_BASE=/home_sairpro/csevolunt/dongzhih/cosmos-framework
+cd "$CODE_BASE"
+source "$CODE_BASE/.venv/bin/activate"
+export COSMOS_ASSETS=/home_sairpro/csevolunt/dongzhih/cosmos_assets
 export NAV_BUNDLE="$COSMOS_ASSETS/examples/data/navigation_sft"
-source_manifest="$PWD/outputs/navi_data/train/video_dataset_file.jsonl"
+source_manifest="$CODE_BASE/outputs/navi_data/train/video_dataset_file.jsonl"
 if [[ ! -s "$source_manifest" ]]; then
   source_manifest="$NAV_BUNDLE/train/video_dataset_file.jsonl"
 fi
-export DATASET_PATH="$PWD/outputs/navi_data_10fps"
+export DATASET_PATH="$CODE_BASE/outputs/navi_data_10fps"
 export BASE_CHECKPOINT_PATH="$COSMOS_ASSETS/checkpoints/Cosmos3-Edge"
 export WAN_VAE_PATH="$COSMOS_ASSETS/checkpoints/wan22_vae/Wan2.2_VAE.pth"
-export PATH="$NAV_BUNDLE/bin:$COSMOS_ASSETS/.venv/bin:$PATH"
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-export IMAGINAIRE_HF_CLI_ENVIRONMENT="$COSMOS_ASSETS/checkpoints/.hf-cli"
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+export PATH="$NAV_BUNDLE/bin:$CUDA_HOME/bin:$PATH"
+export PYTHONPATH="$CODE_BASE${PYTHONPATH:+:$PYTHONPATH}"
+export IMAGINAIRE_HF_CLI_ENVIRONMENT="$CODE_BASE/.cache/cosmos-hf-cli"
 export HF_HUB_CACHE=/home_sairpro/csevolunt/dongzhih/.cache/huggingface/hub
 export HF_HUB_OFFLINE=1 AWS_EC2_METADATA_DISABLED=true TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=1
 ```
+
+Check the launch environment in the same shell. `python` should resolve under `$CODE_BASE/.venv/bin`, `ffprobe` and `ffmpeg` under `$NAV_BUNDLE/bin`, and `nvcc` under your selected toolkit. The coverage decoder calls `ffprobe` by name. The distributed commands below use the active Python to start the workers. [Video metadata reader](cosmos_framework/data/generator/local_datasets/helper.py)
+
+```bash
+command -v python ffprobe ffmpeg nvcc
+python -m torch.distributed.run --help >/dev/null &&
+  ffprobe -version >/dev/null && ffmpeg -version >/dev/null && nvcc -V
+```
+
+Resolve the Edge processor once before starting workers. This uses the same locked Hugging Face CLI and cache as training. Success prints JSON with the local snapshot path. An `unrecognized arguments: --format=json` error identifies an older CLI. Check that `IMAGINAIRE_HF_CLI_ENVIRONMENT` points to the checkout-local CLI environment above. [Downloader](cosmos_framework/utils/checkpoint_db.py) · [Processor revision](cosmos_framework/configs/base/experiment/sft/models/edge_model_config.py)
+
+```bash
+UV_PROJECT_ENVIRONMENT="$IMAGINAIRE_HF_CLI_ENVIRONMENT" \
+  uv run --project "$CODE_BASE/cosmos_framework/utils/hf_cli" --locked --no-default-groups \
+  hf download --format=json nvidia/Cosmos3-Edge --repo-type model \
+  --revision 2a00e87e9976dc3ed5533dd18caf4cdbc3a1bcb2 --include "*"
+```
+
+The pilot, preview and full launch commands pass `job.wandb_mode=online`. Authenticate once with `python -m wandb login --verify` or supply `WANDB_API_KEY` in the launch environment. Runs appear in W&B project `cosmos3`, group `sft`, under the configured job name. You can select a project with `WANDB_PROJECT` and a team with `WANDB_ENTITY`. [W&B project and entity](cosmos_framework/utils/launch_defaults.py)
+
+On a node without W&B connectivity, set `export NAV_WANDB_MODE=offline` before building the launch arguments. Later, run `wandb sync` on the offline run directory printed by W&B. `HF_HUB_OFFLINE` controls the Hugging Face cache independently. [Training guide](docs/training.md) · [W&B initialization and resume](cosmos_framework/utils/wandb_util.py)
 
 ## 2. Prepare and check the training manifest
 
@@ -88,9 +114,10 @@ recipe_args=(
   --sft-toml=examples/toml/sft_config/vision_sft_edge.toml
   --
   trainer.seed=42
+  "job.wandb_mode=${NAV_WANDB_MODE:-online}"
   trainer.callbacks.wandb.log_train_loss_to_console=true
   dataloader_train.max_samples_per_batch=1
-  dataloader_train.dataloader.num_workers=1
+  dataloader_train.dataloader.num_workers=2
   dataloader_train.dataloader.prefetch_factor=1
   dataloader_train.dataloader.datasets.video.dataset.cfg_dropout_rate=0.0
   dataloader_train.dataloader.datasets.video.dataset.temporal_interval_mode=manifest
@@ -130,7 +157,7 @@ On an allocated GPU, this command starts from the original Edge checkpoint, uses
 
 ```bash
 set -o pipefail
-torchrun --standalone --nproc-per-node=1 -m cosmos_framework.scripts.train \
+python -m torch.distributed.run --standalone --nproc-per-node=1 -m cosmos_framework.scripts.train \
   "${recipe_args[@]}" "job.name=${nav_job}_smoke" \
   trainer.max_iter=1 trainer.grad_accum_iter=1 checkpoint.save_iter=1 \
   'scheduler.f_start=[0.02]' 2>&1 | tee -a "$OUTPUT_ROOT/smoke.log"
@@ -145,7 +172,7 @@ The command below uses one allocated GPU by default. Set `NPROC_PER_NODE` to the
 
 ```bash
 set -o pipefail
-torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-1}" -m cosmos_framework.scripts.train \
+python -m torch.distributed.run --standalone --nproc-per-node="${NPROC_PER_NODE:-1}" -m cosmos_framework.scripts.train \
   "${recipe_args[@]}" "job.name=$nav_job" "trainer.max_iter=${TRAIN_STEPS:-500}" 2>&1 | tee -a "$OUTPUT_ROOT/train.log"
 ```
 
@@ -215,7 +242,7 @@ latest=$(cat "$job_dir/checkpoints/latest_checkpoint.txt")
 edge_factory=cosmos_framework.model.generator.mot.unified_mot.Nemotron3DenseVLMoTConfig.from_json_file
 av_lib=$(dirname "$(readlink -f "$NAV_BUNDLE/bin/ffmpeg-libs/libavutil.so.60")")
 LD_LIBRARY_PATH="$NAV_BUNDLE/bin/ffmpeg-libs:$av_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  torchrun --standalone --nproc-per-node=1 -m cosmos_framework.scripts.inference \
+  python -m torch.distributed.run --standalone --nproc-per-node=1 -m cosmos_framework.scripts.inference \
   --checkpoint-path "$job_dir/checkpoints/$latest" --config-file "$job_dir/config.yaml" \
   --experiment-overrides "model.config.vlm_config.model_instance.config.base_config._target_=$edge_factory" \
   --parallelism-preset=throughput --no-guardrails --no-use-ema-weights --seed=42 \
@@ -264,18 +291,17 @@ These counts come from the source manifest's frame counts. Of the expected windo
 
 ### 7a. Prepare three recordings and check them before preparing the full manifest
 
-Run section 1 first. These commands create a small index and an external run directory. Keep the four printed paths for the later steps and for resuming.
+Run section 1 first. This block creates a preview index and a fresh checkpoint directory for the new batch settings. To reuse a full index you already prepared, set `NAV_COVERAGE_DIR` to the dataset directory containing `train/coverage.json` before this block. Keep the four printed paths for resuming.
 
 ```bash
 export NAV_DATA_ROOT=/home_sairpro/csevolunt/dongzhih/dataset
 checkpoint_root=/home_sairpro/csevolunt/dongzhih/checkpoints/cosmos3-edge-navi
-mkdir -p "$checkpoint_root" "$PWD/outputs"
+mkdir -p "$checkpoint_root" "$CODE_BASE/outputs"
 OUTPUT_ROOT=$(mktemp -d "$checkpoint_root/coverage-10fps.XXXXXXXX")
 export OUTPUT_ROOT IMAGINAIRE_OUTPUT_ROOT="${OUTPUT_ROOT:?}"
-preview_dir=$(mktemp -d "$PWD/outputs/navigation_preview.XXXXXXXX")
-coverage_dir=$(mktemp -d "$PWD/outputs/navigation_coverage.XXXXXXXX")
+preview_dir=$(mktemp -d "$CODE_BASE/outputs/navigation_preview.XXXXXXXX")
+coverage_dir=${NAV_COVERAGE_DIR:-$(mktemp -d "$CODE_BASE/outputs/navigation_coverage.XXXXXXXX")}
 coverage_recipe=examples/toml/sft_config/vision_sft_edge_navigation_coverage.toml
-nav_job=navigation_edge_10fps_coverage
 prep=(--full-coverage --source-manifest "$source_manifest" --check-media
       --interndata-root "$NAV_BUNDLE/archive_rgb/InternData" --interndata-root "$NAV_DATA_ROOT/InternData")
 export DATASET_PATH="${preview_dir:?}"
@@ -297,64 +323,200 @@ python -m pytest -q data_preparation/data_check_test.py \
   cosmos_framework/data/generator/local_datasets/sft_dataset_caption_test.py
 ```
 
-To verify the GPU training path on this preview, the nine windows fill five optimizer updates on one GPU with accumulation two. The tenth slot repeats one window. Use a separate job name and a five-update learning-rate cycle for this small run. This block writes its checkpoints under the external run root.
+Set the batch for the preview and the full epoch in the same shell. The defaults use 16 windows per GPU on four H200s. Each GPU runs eight successive forward/backward passes per optimizer update, for a global batch of 512 windows. The per-GPU microbatch controls how many windows share a forward pass. Accumulation reuses memory across passes. To try another batch, set `NPROC_PER_NODE`, `NAV_MICROBATCH` or `NAV_GRAD_ACCUM` before this block.
 
 ```bash
-set -o pipefail
-preview_args=(--sft-toml="$coverage_recipe" -- "job.name=${nav_job}_preview"
-              trainer.steps_per_epoch=5 trainer.max_iter=5
-              'scheduler.cycle_lengths=[5]' 'scheduler.warm_up_steps=[1]' 'scheduler.f_start=[0.02]'
-              checkpoint.save_iter=5)
-python -m cosmos_framework.scripts.train --dryrun "${preview_args[@]}" &&
-  torchrun --standalone --nproc-per-node=1 -m cosmos_framework.scripts.train \
-    "${preview_args[@]}" 2>&1 | tee "$OUTPUT_ROOT/preview.log"
-cat "$OUTPUT_ROOT/cosmos3/sft/${nav_job}_preview/checkpoints/latest_checkpoint.txt"
-```
+gpus=${NPROC_PER_NODE:-4}
+microbatch=${NAV_MICROBATCH:-16}
+accum=${NAV_GRAD_ACCUM:-8}
+nav_job="navigation_edge_10fps_coverage_dp${gpus}_mb${microbatch}_ga${accum}"
 
-### 7b. Prepare the full index and launch one epoch
-
-After the preview, generate the full JSONL, its binary byte-offset index, and `train/coverage.json` in the fresh full dataset directory. This references the existing videos. Read `interndata_captions` to see exactly how many windows received full, partial, or route-goal-only instruction coverage.
-
-```bash
-export DATASET_PATH="${coverage_dir:?}"
-python data_preparation/data_check.py "${prep[@]}" --output-dir "$DATASET_PATH"
-cat "$DATASET_PATH/train/coverage.json"
-```
-
-The table shows the one-GPU TOML defaults. The launch below calculates steps from the **actual** window count and number of data-parallel GPUs. For this recipe one epoch takes `ceil(windows / (GPUs × accumulation))` updates. With eight GPUs and accumulation two, that gives 95,176 updates and six repeated window slots in the final update. [Navigation TOML](examples/toml/sft_config/vision_sft_edge_navigation_coverage.toml) · [Trainer horizon](cosmos_framework/trainer/__init__.py)
-
-| Setting | One-GPU full epoch |
-| --- | --- |
-| Conditioning | Independent draw per window, 50% I2V (1 RGB history frame), 50% V2V (5 RGB history frames), 0% T2V. Text dropout 0. |
-| Batch | One window per rank per microbatch, two accumulation microbatches per optimizer update. |
-| Training length | One epoch, 761,405 optimizer updates. |
-| LR cycle | One cosine cycle of 761,405 updates including 50 linear warmup updates. Base LR `1e-4`, multipliers 0 → 1 → 0. |
-| Optimizer | AdamW, betas 0.9 and 0.95, epsilon `1e-6`, weight decay 0, gradient norm cap 0.1. |
-| Runtime and saves | FSDP, BF16, seed 42, log every update. Save every 10,000 updates and at the end. |
-
-```bash
-set -o pipefail
-export DATASET_PATH="${coverage_dir:?}" IMAGINAIRE_OUTPUT_ROOT="${OUTPUT_ROOT:?}"
-gpus=${NPROC_PER_NODE:-1}    # Single node, one data-parallel rank per allocated GPU
-accum=2
-steps=$(python - "$DATASET_PATH/train/coverage.json" "$gpus" "$accum" <<'PY'
+set_coverage_args() {
+  local job_name=$1 windows global_batch steps warmup
+  windows=$(python - "$DATASET_PATH/train/coverage.json" <<PY
 import json
 import sys
 
 with open(sys.argv[1]) as report:
-    windows = json.load(report)["total_windows"]
-global_batch = int(sys.argv[2]) * int(sys.argv[3])
-print((windows + global_batch - 1) // global_batch)
+    print(json.load(report)["total_windows"])
 PY
-)
-full_args=(--sft-toml="$coverage_recipe" -- "job.name=$nav_job" "trainer.grad_accum_iter=$accum"
-           "trainer.steps_per_epoch=${steps:?}" "trainer.max_iter=$steps" "scheduler.cycle_lengths=[$steps]")
-python -m cosmos_framework.scripts.train --dryrun "${full_args[@]}" &&
-  torchrun --standalone --nproc-per-node="$gpus" -m cosmos_framework.scripts.train \
-    "${full_args[@]}" 2>&1 | tee -a "$OUTPUT_ROOT/coverage.log"
-job_dir="$OUTPUT_ROOT/cosmos3/sft/$nav_job"
-cat "$job_dir/checkpoints/latest_checkpoint.txt"
-printf 'Resolved recipe: %s/config.yaml\n' "$job_dir"
+  ) || return 1
+  if (( windows < 1 || gpus < 1 || microbatch < 1 || accum < 1 )); then
+    echo "Window count, GPU count, microbatch size and accumulation must be positive." >&2
+    return 1
+  fi
+  global_batch=$((gpus * microbatch * accum))
+  steps=$(( (windows + global_batch - 1) / global_batch ))
+  warmup=$((steps > 50 ? 50 : steps - 1))
+  coverage_args=(
+    --sft-toml="$coverage_recipe" --
+    "job.name=$job_name" "job.wandb_mode=${NAV_WANDB_MODE:-online}"
+    "dataloader_train.max_samples_per_batch=$microbatch" "trainer.grad_accum_iter=$accum"
+    "trainer.steps_per_epoch=$steps" "trainer.max_iter=$steps"
+    "scheduler.cycle_lengths=[$steps]" "scheduler.warm_up_steps=[$warmup]"
+  )
+  printf "%s windows, %s slots/update, %s updates, %s repeated slots\n" \
+    "$windows" "$global_batch" "$steps" "$((steps * global_batch - windows))"
+}
 ```
 
-For the audited one-GPU run, the final marker is `iter_000761405`. For eight GPUs it is `iter_000095176`. To resume, restore the printed full dataset and external run directories, the same job name, seed, GPU count and accumulation. Repeat the last block with the same index. The trainer restores the completed update count and the sampler seeks past the corresponding windows before any worker starts prefetching. Section 6 can then generate from this run.
+The nine-window preview repeats 503 slots to exercise a full 512-window update. Each invocation creates a fresh job directory so the trainer performs a forward pass, backward pass and optimizer step even when an earlier preview finished. Compare `DeviceMonitor/max_peak_gpu_mem_gb` across previews for peak tensor memory on the busiest GPU, or `DeviceMonitor/max_peak_gpu_mem_reserved_gb` for peak memory reserved by PyTorch. Both use GiB. W&B’s GPU system chart samples device memory periodically and can miss peaks between samples. If the preview runs out of memory, reduce `NAV_MICROBATCH`, rerun the batch settings block, then repeat the preview. [Device monitor](cosmos_framework/callbacks/device_monitor.py)
+
+```bash
+set -o pipefail
+export DATASET_PATH="${preview_dir:?}"
+mkdir -p "$OUTPUT_ROOT/cosmos3/sft" &&
+  preview_path=$(mktemp -d "$OUTPUT_ROOT/cosmos3/sft/${nav_job}_preview_XXXXXXXX") &&
+  set_coverage_args "${preview_path##*/}" &&
+  coverage_args+=(trainer.callbacks.device_monitor.every_n=1 checkpoint.save_iter=1) &&
+  python -m cosmos_framework.scripts.train --dryrun "${coverage_args[@]}" &&
+  python -m torch.distributed.run --standalone --nproc-per-node="$gpus" \
+    -m cosmos_framework.scripts.train "${coverage_args[@]}" 2>&1 | tee "$preview_path/preview.log" &&
+  cat "$preview_path/checkpoints/latest_checkpoint.txt"
+```
+
+### 7b. Prepare the full index and launch one epoch
+
+Use the existing full index selected in section 7a, or build the JSONL, its binary byte-offset index and `train/coverage.json` from the source videos. The `interndata_captions` field records how many windows have full, partial or route-goal-only instruction coverage.
+
+```bash
+export DATASET_PATH="${coverage_dir:?}"
+if [[ -z "${NAV_COVERAGE_DIR:-}" ]]; then
+  python data_preparation/data_check.py "${prep[@]}" --output-dir "$DATASET_PATH"
+fi
+cat "$DATASET_PATH/train/coverage.json"
+```
+
+For this data-parallel recipe, one epoch takes `ceil(total_windows / (GPUs × windows_per_GPU_microbatch × grad_accum_iter))` optimizer updates. The launch derives the trainer horizon and cosine cycle from the index. For 1,522,810 windows, a global batch of 64 takes 23,794 updates. At 512, the epoch takes **2,975 updates**, with 390 repeated window slots in the final update. [Coverage recipe](examples/toml/sft_config/vision_sft_edge_navigation_coverage.toml) · [Coverage sampler](cosmos_framework/data/generator/local_datasets/navigation_coverage.py)
+
+| Setting | Four-H200 full epoch |
+| --- | --- |
+| Conditioning | Each window draws I2V (one RGB history frame) or V2V (five history frames) with equal probability. Text dropout and T2V probability are zero. |
+| Effective batch | 16 windows per rank × 4 data-parallel ranks × 8 accumulation steps = 512 window slots per optimizer update. |
+| LR cycle | One cosine cycle over 2,975 updates, including 50 warmup updates. Peak LR `1e-4`. |
+| Optimizer | AdamW, betas 0.9 and 0.95, epsilon `1e-6`, weight decay 0, gradient norm cap 0.1. |
+| Recording | FSDP, BF16, seed 42. W&B records `train/loss` and `optim/lr` every update. |
+| Checkpoints | Every 1,250 updates (640,000 window slots) and at the end of the epoch. |
+
+```bash
+set -o pipefail
+export DATASET_PATH="${coverage_dir:?}" IMAGINAIRE_OUTPUT_ROOT="${OUTPUT_ROOT:?}"
+set_coverage_args "$nav_job" &&
+  python -m cosmos_framework.scripts.train --dryrun "${coverage_args[@]}" &&
+  python -m torch.distributed.run --standalone --nproc-per-node="$gpus" \
+    -m cosmos_framework.scripts.train "${coverage_args[@]}" 2>&1 | tee -a "$OUTPUT_ROOT/${nav_job}.log"
+```
+
+Rank zero prints the W&B run URL. The full job name includes the GPU count, microbatch and accumulation so a change to any of them gets a separate checkpoint directory and W&B history. Each preview writes its own log under `$preview_path`. The full job directory holds the resolved config, W&B run ID and latest DCP marker. The expected final marker at global batch 512 is `iter_000002975`. [W&B initialization](cosmos_framework/utils/wandb_util.py)
+
+```bash
+job_dir="$OUTPUT_ROOT/cosmos3/sft/$nav_job"
+cat "$job_dir/wandb_id.txt" "$job_dir/checkpoints/latest_checkpoint.txt"
+printf "Resolved recipe: %s/config.yaml\n" "$job_dir"
+```
+
+For a fresh experiment, use the original Edge DCP and a new job directory. To **resume** a checkpoint, restore the original dataset and output paths, seed and batch settings, then set `nav_job` to the original job directory’s name before repeating the section 7b launch. For runs made with the older guide, that name is `navigation_edge_10fps_coverage`. The trainer restores the optimizer update, the loader converts it to a window offset, and W&B reuses the ID in `wandb_id.txt`. Section 6 can generate from the saved checkpoint.
+
+### 7c. Benchmark throughput on four H200s
+
+Use the full index from section 7b and the shell variables and `set_coverage_args` function from section 7a. This benchmark samples 6,144 indexed windows once so each configuration runs 12 optimizer updates at global batch 512. The sample includes videos from across the full index, with the same window IDs and sampler seed for all cases.
+
+```bash
+bench_dir=$(mktemp -d "$CODE_BASE/outputs/navigation_benchmark.XXXXXXXX") &&
+  python - "${coverage_dir:?}/train/video_dataset_file.jsonl" "$bench_dir" <<'PY'
+import json
+import random
+import struct
+import sys
+from pathlib import Path
+
+import numpy as np
+
+source = Path(sys.argv[1])
+target = Path(sys.argv[2]) / "train"
+manifest = target / source.name
+offsets = np.memmap(source.with_suffix(".idx"), dtype="<u8", mode="r")
+rows = sorted(random.Random(42).sample(range(len(offsets) - 1), 6144))
+
+target.mkdir()
+with source.open("rb") as src, manifest.open("wb") as dst, manifest.with_suffix(".idx").open("wb") as idx:
+    for row in rows:
+        start, end = int(offsets[row]), int(offsets[row + 1])
+        src.seek(start)
+        data = src.read(end - start)
+        if len(data) != end - start or not data.endswith(b"\n"):
+            raise ValueError(f"Invalid indexed row {row} in {source}")
+        idx.write(struct.pack("<Q", dst.tell()))
+        dst.write(data)
+    idx.write(struct.pack("<Q", dst.tell()))
+
+(target / "coverage.json").write_text(json.dumps({"total_windows": len(rows)}), encoding="utf-8")
+PY
+```
+
+Define the runner and use the test commands individually. Each writes its console log, W&B run and final DCP into a fresh directory under `$OUTPUT_ROOT/cosmos3/sft`. Use a filesystem with room for one checkpoint per test.
+
+```bash
+run_coverage_benchmark() (
+  set -o pipefail
+  local microbatch=$1 accum=$2 workers=$3 ac_mode=$4 token_limit=$5
+  local gpus=4 run_dir
+  export DATASET_PATH="${bench_dir:?}" IMAGINAIRE_OUTPUT_ROOT="${OUTPUT_ROOT:?}"
+  mkdir -p "$OUTPUT_ROOT/cosmos3/sft" || return 1
+  run_dir=$(mktemp -d "$OUTPUT_ROOT/cosmos3/sft/nav_bench_mb${microbatch}_ga${accum}_w${workers}_${ac_mode}.XXXXXXXX") ||
+    return 1
+  set_coverage_args "${run_dir##*/}" || return 1
+  coverage_args+=(
+    "dataloader_train.num_workers=$workers"
+    "dataloader_train.max_sequence_length=$token_limit"
+    "model.config.activation_checkpointing.mode=$ac_mode"
+    trainer.callbacks.iter_speed.hit_thres=3
+    trainer.callbacks.device_monitor.every_n=12
+    trainer.callbacks.device_monitor.log_memory_detail=false
+  )
+  python -m torch.distributed.run --standalone --nproc-per-node="$gpus" \
+    -m cosmos_framework.scripts.train "${coverage_args[@]}" 2>&1 | tee "$run_dir/benchmark.log"
+)
+```
+
+| Test | Command |
+| --- | --- |
+| Current settings | `run_coverage_benchmark 16 8 1 full 45056` |
+| Two video-loading workers per GPU | `run_coverage_benchmark 16 8 2 full 45056` |
+| Save activations and avoid recomputing them | `run_coverage_benchmark 16 8 2 none 45056` |
+| Try 32 windows per GPU if the previous test has memory headroom | `run_coverage_benchmark 32 4 2 none 90112` |
+
+If `none` exhausts GPU memory, try `selective` in the same command. If data loading still takes substantial time, test four workers per rank within the job's CPU allocation. The larger per-GPU batch uses a larger packing limit so the loader can fit all 32 windows. [Coverage packer](cosmos_framework/data/generator/local_datasets/navigation_coverage.py) · [Activation checkpointing modes](cosmos_framework/configs/toml_config/sft_config.py)
+
+Compare W&B `timer/iter_speed` over updates 5–11. Divide 512 by the median seconds per update for windows per second across four GPUs. `timer/dataloader_train` measures average data-loading time per microbatch on the logging rank. `DeviceMonitor/max_peak_gpu_mem_reserved_gb` at update 12 reports the highest PyTorch reservation on any rank up to that update. Use the fastest stable configuration with room for larger batches of tokens in the full index and for allocations outside PyTorch. [Throughput logging](cosmos_framework/callbacks/iter_speed.py) · [Training timers](cosmos_framework/callbacks/wandb_log_base.py) · [Peak memory logging](cosmos_framework/callbacks/device_monitor.py)
+
+For the full run, set `microbatch` and `accum` to the winning values. In section 7b, use a fresh `nav_job` and add the winning `dataloader_train.num_workers`, `dataloader_train.max_sequence_length`, and `model.config.activation_checkpointing.mode` overrides to `coverage_args` after `set_coverage_args` and before the dry run. All four tests keep the effective batch at 512, which gives 2,975 updates on the full index.
+
+
+### 7d. Fine-tune Nano on the indexed navigation data
+
+Use `examples/launch_sft_navi_nano.sh` from section 1’s training environment. The launcher uses the same 10 FPS windows and Wan2.2 VAE, with Nano’s generation-side optimizer settings. The full index defaults to `outputs/navigation_coverage`. Set `DATASET_PATH` to the directory containing `train/coverage.json` if you moved it. [Nano recipe](examples/toml/sft_config/vision_sft_nano_navigation_coverage.toml) · [Launcher](examples/launch_sft_navi_nano.sh)
+
+If you used `hf download nvidia/Cosmos3-Nano` with its default cache, the launcher finds that snapshot and its tokenizer automatically. It converts the weights on CPU into `../cosmos_assets/checkpoints/Cosmos3-Nano-dcp`, alongside Edge. You can also set `BASE_CHECKPOINT_PATH` to a local snapshot or a training DCP containing `model/.metadata`. The empty assignment below clears any Edge path inherited from section 1.
+
+```bash
+BASE_CHECKPOINT_PATH= bash examples/launch_sft_navi_nano.sh --prepare-checkpoint
+
+DATASET_PATH=outputs/navigation_preview BASE_CHECKPOINT_PATH= \
+  bash examples/launch_sft_navi_nano.sh
+
+DATASET_PATH=outputs/navigation_coverage BASE_CHECKPOINT_PATH= \
+  bash examples/launch_sft_navi_nano.sh
+```
+
+To keep the camera's full field of view at its recorded pixel size, set `NAV_RESOLUTION=native` on the launch command. The decoder reads InternData at 480 × 272 and R2R/RxR at 640 × 480. Both sizes can share a packed batch. This uses the existing index. The default `256` profile uses the crops in section 3. Use the original resolution setting when resuming a run.
+
+This example starts a new Nano run with 1,024 windows per update on four GPUs. Eight native windows per GPU fit the default packing budget even for 25-frame R2R/RxR clips with maximum-length captions. Use `--dry-run` to inspect the config before allocating GPUs.
+
+```bash
+NAV_RESOLUTION=native NAV_MICROBATCH=8 NAV_GRAD_ACCUM=32 NAV_WORKERS=4 \
+  DATASET_PATH=outputs/navigation_coverage BASE_CHECKPOINT_PATH= \
+  bash examples/launch_sft_navi_nano.sh
+```
+
+On four GPUs the defaults are two windows per GPU and eight accumulation passes. The 1,522,810-window index gives 64 window slots per optimizer update and 23,794 updates per epoch. The nine-window preview completes one update and records peak VRAM in W&B. Use `--help` for the batch, worker, learning-rate and W&B options, and `--dry-run` to check the resolved config on CPU.

@@ -92,24 +92,28 @@ def get_video_metadata(video_path: str) -> dict:
 
 
 def ffmpeg_decode_video(
-    video_path: str, scale_hw: tuple[int, int] | None = None, num_threads: int = 1
+    video_path: str,
+    scale_hw: tuple[int, int] | None = None,
+    num_threads: int = 1,
+    *,
+    source_hw: tuple[int, int] | None = None,
 ) -> Generator[np.ndarray, None, None]:
     """
     Decode video frames using ffmpeg and yield HWC uint8 RGB frames.
 
     Args:
         video_path: Path to the video file
-        scale_hw: Tuple of width and height to scale the video to (default: None)
+        scale_hw: Optional (height, width) to scale each frame to.
+        source_hw: Already-probed (height, width) for native decoding.
 
     Yields:
         np.ndarray: HWC uint8 RGB frames
     """
-    if scale_hw is None:
+    output_hw = scale_hw if scale_hw is not None else source_hw
+    if output_hw is None:
         metadata = get_video_metadata(video_path)
-        out_width = metadata["width"]
-        out_height = metadata["height"]
-    else:
-        out_height, out_width = scale_hw
+        output_hw = metadata["height"], metadata["width"]
+    out_height, out_width = output_hw
 
     # Calculate frame size in bytes
     frame_size = out_width * out_height * 3  # 3 channels (RGB)

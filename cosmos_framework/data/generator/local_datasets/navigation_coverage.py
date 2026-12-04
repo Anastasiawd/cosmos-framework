@@ -71,8 +71,17 @@ class IndexedNavigationWindows(Dataset):
 class NavigationWindowSampler(Sampler[int]):
     """Shard one global permutation and pad it to a whole number of optimizer updates."""
 
-    def __init__(self, count: int, rank: int, world_size: int, accumulation: int, epochs: int, seed: int):
-        if min(count, world_size, accumulation, epochs) < 1 or not 0 <= rank < world_size:
+    def __init__(
+        self,
+        count: int,
+        rank: int,
+        world_size: int,
+        accumulation: int,
+        epochs: int,
+        seed: int,
+        samples_per_batch: int = 1,
+    ):
+        if min(count, world_size, accumulation, samples_per_batch, epochs) < 1 or not 0 <= rank < world_size:
             raise ValueError("Expected a nonempty dataset, positive epoch and batch sizes, and a valid data rank")
         self.count = count
         self.rank = rank
@@ -80,8 +89,9 @@ class NavigationWindowSampler(Sampler[int]):
         self.epochs = epochs
         self.seed = seed
         self.start = 0
-        update_size = world_size * accumulation
-        self.per_rank_per_epoch = ((count + update_size - 1) // update_size) * accumulation
+        windows_per_rank_update = accumulation * samples_per_batch
+        update_size = world_size * windows_per_rank_update
+        self.per_rank_per_epoch = ((count + update_size - 1) // update_size) * windows_per_rank_update
 
     def __len__(self) -> int:
         return self.epochs * self.per_rank_per_epoch - self.start
@@ -91,8 +101,8 @@ class NavigationWindowSampler(Sampler[int]):
         for current_epoch in range(epoch, self.epochs):
             generator = torch.Generator(device="cpu").manual_seed(self.seed + current_epoch)
             order = torch.randperm(self.count, generator=generator, device="cpu")
-            for microstep in range(first, self.per_rank_per_epoch):
-                slot = microstep * self.world_size + self.rank
+            for window in range(first, self.per_rank_per_epoch):
+                slot = window * self.world_size + self.rank
                 yield int(order[slot % self.count])
             first = 0
 
@@ -109,13 +119,15 @@ class NavigationCoverageLoader:
         max_sequence_length: int = 45056,
         max_samples_per_batch: int = 1,
         num_workers: int = 1,
+        preserve_source_resolution: bool = False,
     ):
-        if max_samples_per_batch != 1 or not 0 <= i2v_probability <= 1:
-            raise ValueError("Coverage requires one window per microbatch and an I2V probability in [0, 1]")
+        if max_samples_per_batch < 1 or not 0 <= i2v_probability <= 1:
+            raise ValueError("Coverage requires a positive microbatch size and an I2V probability in [0, 1]")
         decoder = SFTDataset(
             metadata=[],
             num_video_frames=25,
             resolution="256",
+            preserve_source_resolution=preserve_source_resolution,
             s3_credentials={},
             temporal_interval_mode="manifest",
             frame_selection_mode="first",
@@ -127,13 +139,20 @@ class NavigationCoverageLoader:
         )
         self.dataset = IndexedNavigationWindows(Path(manifest), decoder)
         self.sampler = NavigationWindowSampler(
-            len(self.dataset), distributed.get_rank(), distributed.get_world_size(), grad_accum_iter, num_epochs, seed
+            len(self.dataset),
+            distributed.get_rank(),
+            distributed.get_world_size(),
+            grad_accum_iter,
+            num_epochs,
+            seed,
+            samples_per_batch=max_samples_per_batch,
         )
+        self.max_samples_per_batch = max_samples_per_batch
         self.max_sequence_length = max_sequence_length
         self.num_workers = num_workers
 
     def validate_training_horizon(self, microbatches: int) -> None:
-        expected = self.sampler.per_rank_per_epoch * self.sampler.epochs
+        expected = self.sampler.per_rank_per_epoch * self.sampler.epochs // self.max_samples_per_batch
         if microbatches != expected:
             raise ValueError(
                 f"Configured {microbatches} microbatches per rank, coverage requires {expected}. "
@@ -141,12 +160,13 @@ class NavigationCoverageLoader:
             )
 
     def set_start_iteration(self, microbatches: int) -> None:
-        if not 0 <= microbatches <= self.sampler.per_rank_per_epoch * self.sampler.epochs:
+        consumed_windows = microbatches * self.max_samples_per_batch
+        if not 0 <= consumed_windows <= self.sampler.per_rank_per_epoch * self.sampler.epochs:
             raise ValueError(f"Resume position {microbatches} is outside the indexed training horizon")
-        self.sampler.start = microbatches
+        self.sampler.start = consumed_windows
 
     def __len__(self) -> int:
-        return len(self.sampler)
+        return len(self.sampler) // self.max_samples_per_batch
 
     def __iter__(self) -> Iterator[dict]:
         # Construct the stock packer only after the trainer restores the checkpoint position.
@@ -165,12 +185,18 @@ class NavigationCoverageLoader:
             tokenizer_temporal_compression_factor=4,
             patch_spatial=2,
             max_sequence_length=self.max_sequence_length,
-            max_samples_per_batch=1,
+            max_samples_per_batch=self.max_samples_per_batch,
+            lookahead_limit=1,  # A checkpoint offset assumes windows are packed in sampler order.
             dataset_name="video",
         )
         batches = iter(packer)
-        for _ in range(len(self.sampler)):
+        for _ in range(len(self)):
             batch = next(batches, None)
             if batch is None or batch["_dropped_count"]:
                 raise RuntimeError("Coverage interrupted: the packer did not yield every indexed window")
+            if len(batch["dataset_name"]) != self.max_samples_per_batch:
+                raise RuntimeError(
+                    f"Coverage requires {self.max_samples_per_batch} consecutive windows per microbatch. "
+                    f"The packer could not fit them under max_sequence_length={self.max_sequence_length}."
+                )
             yield batch

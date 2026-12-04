@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-# One pass over the indexed InternData + VLN-CE 10 FPS manifest, one data-parallel GPU.
+# One pass over 1,522,810 navigation windows on four data-parallel H200s (16 windows/rank, accumulation 8).
 # NAVIGATION_SFT.md derives the epoch and cosine cycle length from the actual index for other allocations.
 [job]
 task = "vfm"
@@ -9,11 +9,11 @@ experiment = "vision_sft_edge_navigation_coverage"
 project = "cosmos3"
 group = "sft"
 name = "navigation_edge_10fps_coverage"
-wandb_mode = "disabled"
+wandb_mode = "disabled"  # The navigation launch sets job.wandb_mode=online.
 
 [dataloader_train]
 i2v_probability = 0.5        # Remaining 0.5 uses five observed frames (V2V). T2V is disabled.
-max_samples_per_batch = 1
+max_samples_per_batch = 16
 max_sequence_length = 45056
 
 [model]
@@ -43,7 +43,7 @@ weight_decay = 0
 fused = true
 
 [scheduler]
-cycle_lengths = [761405]
+cycle_lengths = [2975]
 warm_up_steps = [50]
 f_start = [0.0]
 f_max = [1.0]
@@ -52,9 +52,9 @@ f_min = [0.0]
 [trainer]
 distributed_parallelism = "fsdp"
 num_epochs = 1
-steps_per_epoch = 761405
-max_iter = 761405
-grad_accum_iter = 2
+steps_per_epoch = 2975
+max_iter = 2975
+grad_accum_iter = 8
 logging_iter = 1
 
 [trainer.callbacks.grad_clip]
@@ -63,4 +63,4 @@ force_finite = true
 
 [checkpoint]
 load_path = "${oc.env:BASE_CHECKPOINT_PATH}"
-save_iter = 10000
+save_iter = 1250  # 640,000 window slots at global batch 512.
