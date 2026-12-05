@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ import torch
 from cosmos_framework.data.generator.action.utils.action_processing import (
     ActionProcessingRecord,
     make_batched_action_processing_fields,
+    make_camera_global_asinh_normalizer,
     pad_action_to_max_dim,
 )
 from cosmos_framework.data.generator.action.utils.domain_utils import (
@@ -116,11 +118,20 @@ def build_action_batch(
     device: Any = "cuda",
     action_domain_ids: torch.Tensor | None = None,
     format_prompt_as_json: bool = True,
+    num_observed_video_frames: int = 1,
+    video_temporal_downsample: int = 4,
 ) -> dict:
     """Build an Action data batch from pre-loaded video and action tensors."""
     video = crop_media_to_content(video, content_crop_box)
-    target_frames = action_chunk_size + 1
+    target_frames = action_chunk_size + num_observed_video_frames
     _, num_frames, h, w = video.shape
+    if num_observed_video_frames > 1:
+        if num_frames < num_observed_video_frames:
+            raise ValueError(
+                f"WAM requires {num_observed_video_frames} real observed RGB frames, received {num_frames}"
+            )
+        video = video[:, :num_observed_video_frames]
+        num_frames = num_observed_video_frames
 
     if num_frames < target_frames:
         pad = video[:, -1:].repeat(1, target_frames - num_frames, 1, 1)
@@ -128,10 +139,11 @@ def build_action_batch(
     elif num_frames > target_frames:
         video = video[:, :target_frames]
 
-    if resolution is None:
-        resolution = get_vision_data_resolution((h, w))
-
-    target_w, target_h = find_closest_target_size(h, w, resolution)
+    navigation_history = num_observed_video_frames > 1 and domain_name == "camera_pose"
+    if navigation_history:
+        target_w, target_h = w, h  # Native camera canvas used by navigation SFT.
+    else:
+        target_w, target_h = find_closest_target_size(h, w, resolution or get_vision_data_resolution((h, w)))
     pad_dict: dict[str, Any] = {"video": video}
     reflection_pad_to_target(pad_dict, ["video"], keep_aspect_ratio=True, target_w=target_w, target_h=target_h)
     video_padded = pad_dict["video"]
@@ -142,6 +154,8 @@ def build_action_batch(
         video_length=target_frames,
         action_length=action_chunk_size,
         has_text=True,
+        num_observed_video_frames=num_observed_video_frames,
+        video_temporal_downsample=video_temporal_downsample,
     )
 
     ai_caption = (
@@ -159,7 +173,9 @@ def build_action_batch(
 
     action_processing_record = ActionProcessingRecord(
         raw_action_dim=raw_action_dim,
-        action_normalizer=None,
+        action_normalizer=make_camera_global_asinh_normalizer(pose_convention="backward_anchored")
+        if navigation_history
+        else None,
     )
 
     return {
@@ -199,6 +215,9 @@ def get_action_sample_data(
     device: Any,
     raw_action_dim: int | None = None,
     format_prompt_as_json: bool | None = None,
+    num_observed_video_frames: int = 1,
+    video_temporal_downsample: int = 4,
+    keep_last: bool = False,
 ) -> dict:
     """Load observation image/video + optional actions and build an Action inference batch."""
     domain_name = domain_name.lower().strip()
@@ -263,7 +282,18 @@ def get_action_sample_data(
                 f"the action file it is given"
             )
 
-    frames, _ = read_media_frames(Path(vision_path), max_frames=action_chunk_size + 1)
+    if num_observed_video_frames > 1:
+        frames, media_fps = read_media_frames(
+            Path(vision_path), max_frames=num_observed_video_frames, keep_last=keep_last
+        )
+        if frames.shape[1] < num_observed_video_frames:
+            raise ValueError(
+                f"WAM needs {num_observed_video_frames} observed RGB frames; the input has {frames.shape[1]}"
+            )
+        if not math.isclose(media_fps, fps, rel_tol=1e-3):
+            raise ValueError(f"Resample the WAM observation clip to {fps} FPS (received {media_fps:g})")
+    else:
+        frames, _ = read_media_frames(Path(vision_path), max_frames=action_chunk_size + 1)
     action, raw_action_dim = _load_actions(action_path, model_mode, action_chunk_size, max_action_dim, raw_action_dim)
 
     return build_action_batch(
@@ -282,4 +312,6 @@ def get_action_sample_data(
         batch_size=batch_size,
         device=device,
         format_prompt_as_json=True if format_prompt_as_json is None else format_prompt_as_json,
+        num_observed_video_frames=num_observed_video_frames,
+        video_temporal_downsample=video_temporal_downsample,
     )

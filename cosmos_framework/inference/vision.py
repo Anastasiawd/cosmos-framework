@@ -282,7 +282,7 @@ def detect_aspect_ratio(width: int, height: int) -> str:
 
 
 def read_media_frames(
-    path: Path, max_frames: int, *, video_decoder: VideoDecoderBackend = "torchcodec"
+    path: Path, max_frames: int, *, video_decoder: VideoDecoderBackend = "torchcodec", keep_last: bool = False
 ) -> tuple[torch.Tensor, float]:
     """Read an image or video into a uint8 tensor of shape (C, T, H, W)."""
     ext = path.suffix.lower()
@@ -297,7 +297,8 @@ def read_media_frames(
         frames, fps = decode_video_pyav_thwc_uint8(path)  # [T,H,W,C]
     else:
         frames, fps = decode_video_thwc_uint8(path)  # [T,H,W,C]
-    frames = frames[:max_frames].permute(0, 3, 1, 2).permute(1, 0, 2, 3)
+    frames = frames[-max_frames:] if keep_last else frames[:max_frames]
+    frames = frames.permute(3, 0, 1, 2)
     return frames, fps
 
 

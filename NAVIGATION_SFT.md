@@ -1,6 +1,6 @@
-# Cosmos3-Edge navigation fine-tuning
+# Cosmos3 navigation fine-tuning
 
-Run these commands from the Cosmos Framework checkout. Store checkpoints under `/home_sairpro/csevolunt/dongzhih/checkpoints/cosmos3-edge-navi/`. The training sources are InternData and the R2R and RxR train splits from VLN-CE. Reserve OmniNavBench for zero-shot evaluation.
+Run these commands from the Cosmos Framework checkout. The Edge examples store checkpoints under `/home_sairpro/csevolunt/dongzhih/checkpoints/cosmos3-edge-navi/`. The training sources are InternData and the R2R and RxR train splits from VLN-CE. Reserve OmniNavBench for zero-shot evaluation. For joint Nano video and trajectory training, use [section 7e](#7e-train-nano-to-predict-future-video-and-camera-trajectory-together).
 
 For **one complete pass over every frame on the 10 FPS timeline**, run section 1 and then [section 7](#7-train-one-complete-10-fps-epoch) in the same Bash shell. Section 7 includes a three-recording preflight. Sections 2–5 describe the separate 500-update random-crop pilot. Both recipes train one checkpoint for image-to-video and video-to-video. Section 6 generates a 25-frame rollout including the supplied observations.
 
@@ -520,3 +520,36 @@ NAV_RESOLUTION=native NAV_MICROBATCH=8 NAV_GRAD_ACCUM=32 NAV_WORKERS=4 \
 ```
 
 On four GPUs the defaults are two windows per GPU and eight accumulation passes. The 1,522,810-window index gives 64 window slots per optimizer update and 23,794 updates per epoch. The nine-window preview completes one update and records peak VRAM in W&B. Use `--help` for the batch, worker, learning-rate and W&B options, and `--dry-run` to check the resolved config on CPU.
+
+### 7e. Train Nano to predict future video and camera trajectory together
+
+At every training step the joint world-action model (WAM) sees the navigation instruction and five consecutive RGB observations ending at time `t`. At 10 FPS the observations cover `t−0.4 s … t`. It jointly predicts 24 RGB frames and 24 camera poses at `t+0.1 s … t+2.4 s`. Each 9D pose has three translation coordinates in metres and a 6D rotation, expressed in the camera frame at `t`. The 29 RGB frames form eight causal Wan VAE latents. The first two latents condition generation, the remaining six and all 24 action tokens receive supervision. Expert poses appear only as prediction targets. [Window decoder](cosmos_framework/data/generator/local_datasets/navigation_coverage.py) · [Sequence plan](cosmos_framework/data/generator/action/utils/transforms.py)
+
+The reasoner's text-conditioning layers, generator and camera action head learn from the two flow-matching losses. On the released Nano this selects 14.55 billion parameters for optimization. The text output head and Wan VAE stay frozen. [Model and optimizer](cosmos_framework/configs/base/experiment/sft/vision_sft_nano.py)
+
+The prepared index at `outputs/navigation_trajectory_history5_future24` contains **1,521,478 windows** (1,492,195 InternData, 4,068 R2R and 25,215 RxR). Each full window uses one recording at native resolution, 480 × 272 for InternData and 640 × 480 for VLN-CE. Windows advance by 24 samples, with a final end-aligned window when needed. Preparation excluded 6,895 VLN-CE recordings shorter than 29 sampled frames and 10,947 candidate windows with missing pose files. InternData sub-instructions are matched to the **future** interval in the original episode. VLN-CE uses its train route instruction. [Dataset preparation](data_preparation/prepare_navigation_trajectories.py)
+
+To build the paired index on another machine, use the full recording manifest and raw pose tables. The section 1 variables identify the manifest, annotation roots and raw dataset.
+
+```bash
+.venv/bin/python -m data_preparation.prepare_navigation_trajectories \
+  --source-manifest "$source_manifest" --raw-root "$NAV_DATA_ROOT" \
+  --interndata-root "$NAV_BUNDLE/archive_rgb/InternData" --interndata-root "$NAV_DATA_ROOT/InternData" \
+  --output-dir outputs/navigation_trajectory_history5_future24
+```
+
+To start a fresh run from the released Nano on one node with eight H200s, use the following command. The launcher resolves the cached Nano model and its action head. W&B records the run in project `cosmos3`, group `navigation_wam`. Eight windows per GPU and four accumulation passes give **256 windows per optimizer update and 5,944 updates per epoch**. The sampler repeats 186 windows to fill the final update. [Recipe](examples/toml/sft_config/navigation_wam_nano.toml) · [Launcher](examples/launch_sft_navi_nano_wam.sh)
+
+```bash
+NPROC_PER_NODE=8 NAV_MICROBATCH=8 NAV_GRAD_ACCUM=4 NAV_WORKERS=2 \
+  DATASET_PATH=outputs/navigation_trajectory_history5_future24 BASE_CHECKPOINT_PATH= \
+  NAV_WANDB_MODE=online bash examples/launch_sft_navi_nano_wam.sh
+```
+
+To initialize a new run from your previous video-only fine-tune, set `BASE_CHECKPOINT_PATH` to its `checkpoints/iter_*` directory containing `model/.metadata`. On the first launch the converter combines those backbone weights with the released Nano action head and writes a sibling directory ending in `-wam-dcp`. A DCP that already includes the action head can be used directly. To resume a joint run, set the same `IMAGINAIRE_OUTPUT_ROOT` and `NAV_JOB_NAME` with the original batch geometry. [Conversion](cosmos_framework/scripts/convert_model_to_dcp.py) · [Checkpoint loading](cosmos_framework/checkpoint/dcp.py)
+
+Changing `NPROC_PER_NODE`, `NAV_MICROBATCH` or `NAV_GRAD_ACCUM` on the launch command recomputes the epoch and scheduler lengths. The TOML defaults (8 GPUs × 2 windows × 8 accumulation) give 11,887 updates per epoch. Append `--dry-run` to inspect the resolved settings. The default checkpoint cadence is every 5,000 optimizer updates plus the final update. Set `NAV_SAVE_EVERY` to change it. Use a fresh run name for this dataset. Resuming the old first-frame-only run would restore its optimizer step and sampler position.
+
+Both losses have weight 1 by default, and the peak learning rate is `2e-5` for all trainable parameters. W&B records `train/loss` each update and the two-update averages `train@2_detail/flow_matching_loss_vision` and `train@2_detail/flow_matching_loss_action`. To change their relative weight, append e.g. `-- model.config.rectified_flow_training_config.action_loss_weight=0.5`. For trajectory decoding, use `domain_name=camera_pose`, the `backward_anchored` pose convention and the same `global_asinh` camera normalizer. [Flow-matching objectives](cosmos_framework/model/generator/omni_mot_model.py) · [Camera normalization](cosmos_framework/data/generator/action/utils/action_processing.py)
+
+For windowed evaluation, pass a 10 FPS clip ending at the decision time. In the inference request set `model_mode="wam"`, `domain_name="camera_pose"`, `condition_frame_indexes_vision=[0,1]`, `condition_video_keep="last"`, `num_frames=29`, `action_chunk_size=24` and `fps=10`. Supply the structured navigation caption as `prompt` and set `format_prompt_as_json=false`. The loader takes the last five real observations, preserves their native resolution and decodes the 24 predicted poses with the training normalizer. Output action rows 0 and 23 give the poses at `t+0.1 s` and `t+2.4 s`, respectively. In the returned video, frames 0–4 correspond to the observed prefix and frames 5–28 to the forecast. [WAM input](cosmos_framework/inference/action.py) · [Inference dispatch](cosmos_framework/inference/inference.py)

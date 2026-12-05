@@ -181,7 +181,14 @@ def window_instruction(
     return " ".join(clauses), "First-person navigation.", kind
 
 
-def fixed_windows(name: str, row: dict, roots: tuple[Path, ...]) -> Iterator[dict]:
+def fixed_windows(
+    name: str,
+    row: dict,
+    roots: tuple[Path, ...],
+    *,
+    spans: Iterator[tuple[int, int]] | None = None,
+    caption_start_offset: int = 0,
+) -> Iterator[dict]:
     (parent,) = row["t2w_windows"]
     if (parent["start_frame"], parent["end_frame"]) != (0, row["nb_frames"] - 1):
         raise ValueError("Expected one window covering the entire prepared recording")
@@ -205,11 +212,12 @@ def fixed_windows(name: str, row: dict, roots: tuple[Path, ...]) -> Iterator[dic
             # The source builder stores the original goal in context when splitting a long recording.
             goal = caption["context"].partition("Overall route instruction: ")[2] or caption["temporal_caption"]
 
-    n = 1 + (row["nb_frames"] - 1) // stride
-    for start, end in coverage_windows(n, stride):
+    if spans is None:
+        spans = coverage_windows(1 + (row["nb_frames"] - 1) // stride, stride)
+    for start, end in spans:
         text, context, kind = caption["temporal_caption"], caption["context"], "route_goal"
         if name == "InternData":
-            text, context, kind = window_instruction(steps, goal, offset + start, offset + end)
+            text, context, kind = window_instruction(steps, goal, offset + start + caption_start_offset, offset + end)
         length = 1 + (end - start) // stride
         yield {
             "start_frame": start,

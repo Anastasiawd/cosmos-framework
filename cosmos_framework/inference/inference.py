@@ -1042,6 +1042,21 @@ def get_sample_data(
         if getattr(model, "_bimanual_action_contract", None) is not None:
             if sample_args.num_frames != sample_args.action_chunk_size + 1:
                 raise ValueError("Bimanual num_frames must equal action_chunk_size + 1 after tokenizer alignment")
+        history_options = {}
+        if sample_args.model_mode == ModelMode.WAM:
+            prefix = sample_args.condition_frame_indexes_vision
+            if not prefix or prefix != list(range(len(prefix))):
+                raise ValueError("WAM conditioning must be a contiguous prefix of RGB latents starting at 0")
+            if len(prefix) > 1:
+                factor = model.config.tokenizer.temporal_compression_factor
+                observed = 1 + (len(prefix) - 1) * factor
+                if sample_args.num_frames != observed + sample_args.action_chunk_size:
+                    raise ValueError(f"WAM num_frames must equal {observed} observed RGB frames plus action_chunk_size")
+                history_options = dict(
+                    num_observed_video_frames=observed,
+                    video_temporal_downsample=factor,
+                    keep_last=sample_args.condition_video_keep == "last",
+                )
         return get_action_sample_data(
             model_config=model,
             batch_size=sample_args.num_outputs,
@@ -1059,6 +1074,7 @@ def get_sample_data(
             max_action_dim=model.config.max_action_dim,
             fps=sample_args.fps,
             device=device,
+            **history_options,
         )
 
     if sample_args.model_mode == ModelMode.IMAGE2IMAGE:

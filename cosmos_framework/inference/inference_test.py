@@ -10,6 +10,67 @@ from unittest.mock import Mock
 import pytest
 
 
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_navigation_wam_conditions_on_five_real_rgb_frames_and_generates_24_poses(monkeypatch):
+    import torch
+
+    from cosmos_framework.inference import action as action_module
+    from cosmos_framework.inference.args import ModelMode
+    from cosmos_framework.inference.inference import get_sample_data
+
+    video = torch.arange(7, dtype=torch.uint8)[None, :, None, None].expand(3, -1, 32, 64)
+
+    def read_frames(path, max_frames, *, keep_last):
+        assert max_frames == 5
+        return video[:, -max_frames:] if keep_last else video[:, :max_frames], 10.0
+
+    monkeypatch.setattr(action_module, "read_media_frames", read_frames)
+    model = SimpleNamespace(
+        config=SimpleNamespace(max_action_dim=64, tokenizer=SimpleNamespace(temporal_compression_factor=4)),
+        input_video_key="video",
+    )
+    args = SimpleNamespace(
+        model_mode=ModelMode.WAM,
+        multiview=None,
+        is_joint_cam_lidar_transfer=False,
+        transfer_hints=[],
+        camera_trajectory=None,
+        vision_path=Path("observations.mp4"),
+        prompt="turn",
+        num_outputs=1,
+        action_path=None,
+        domain_name="camera_pose",
+        view_point="ego_view",
+        raw_action_dim=9,
+        format_prompt_as_json=False,
+        image_size=480,
+        content_crop_box=None,
+        condition_frame_indexes_vision=[0, 1],
+        condition_video_keep="last",
+        fps=10,
+        num_frames=29,
+        action_chunk_size=24,
+    )
+    batch = get_sample_data(args, model, device="cpu")
+    sequence = batch["sequence_plan"][0]
+    assert sequence.condition_frame_indexes_vision == [0, 1] and sequence.condition_frame_indexes_action == []
+    assert sequence.action_start_frame_offset == 5
+    pixels = batch["video"][0][0]
+    assert pixels.shape == (3, 29, 32, 64)
+    torch.testing.assert_close(pixels[:, :5], video[:, -5:])
+    torch.testing.assert_close(pixels[:, 5:], video[:, -1:].expand(-1, 24, -1, -1))
+    assert batch["action"][0][0].shape == (24, 64) and not batch["action"][0][0].any()
+    assert batch["action_processing_record"][0].action_normalizer is not None
+    args.num_frames = 25
+    with pytest.raises(ValueError, match="num_frames"):
+        get_sample_data(args, model, device="cpu")
+    args.num_frames = 29
+    video = video[:, :1]
+    with pytest.raises(ValueError, match="5 observed RGB frames"):
+        get_sample_data(args, model, device="cpu")
+
+
 def _diffusion_cache_setup_args(**overrides: Any) -> SimpleNamespace:
     fields: dict[str, Any] = dict(
         diffusion_cache=True,

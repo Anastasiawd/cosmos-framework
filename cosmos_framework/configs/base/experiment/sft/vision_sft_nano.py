@@ -362,6 +362,37 @@ vision_sft_nano_navigation_coverage.dataloader_train = L(NavigationCoverageLoade
 )
 
 
-for _item in [vision_sft_nano, vision_sft_nano_mapstyle_dataloader, vision_sft_nano_navigation_coverage]:
+navigation_wam_nano = copy.deepcopy(vision_sft_nano_navigation_coverage)
+navigation_wam_nano.job.name = "navigation_wam_nano"
+navigation_wam_nano.model.config.action_gen = True
+navigation_wam_nano.model.config.tokenizer.encode_exact_durations = [21, 25, 29]
+# The loader applies the token budget to whole windows. Keep every pose and RGB target in the model.
+navigation_wam_nano.model.config.max_num_tokens_after_packing = -1
+navigation_wam_nano.model.config.rectified_flow_training_config.action_loss_weight = 1.0
+navigation_wam_nano.dataloader_train.i2v_probability = 0.0
+navigation_wam_nano.dataloader_train.trajectory_action_dim = "${model.config.max_action_dim}"
+navigation_wam_nano.dataloader_train.preserve_source_resolution = True
+navigation_wam_nano.trainer.callbacks.every_n_sample_reg = dict(save_s3=False)
+navigation_wam_nano.trainer.callbacks.every_n_sample_ema = dict(save_s3=False)
+# Video and action losses backpropagate through the text-conditioning side of joint attention.
+navigation_wam_nano.optimizer.keys_to_select = [
+    "language_model.model.embed_tokens",
+    "language_model.model.layers.",
+    "moe_gen",
+    "time_embedder",
+    "vae2llm",
+    "llm2vae",
+    "action2llm",
+    "llm2action",
+    "action_modality_embed",
+]
+
+
+for _item in [
+    vision_sft_nano,
+    vision_sft_nano_mapstyle_dataloader,
+    vision_sft_nano_navigation_coverage,
+    navigation_wam_nano,
+]:
     _name = [k for k, v in globals().items() if v is _item][0]
     cs.store(group="experiment", package="_global_", name=_name, node=_item)

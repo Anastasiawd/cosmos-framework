@@ -586,6 +586,19 @@ def test_camera_defaults_match_upstream() -> None:
         )
 
 
+@pytest.mark.parametrize("prefix,expected", [([0], "backward_chunk_anchored_16f"), ([0, 1], "backward_anchored")])
+def test_camera_wam_pose_convention_matches_the_observation_prefix(prefix, expected):
+    overrides = OmniSampleOverrides(domain_name="camera_pose", condition_frame_indexes_vision=prefix)
+    model = types.SimpleNamespace(video_temporal_causal=False)
+    meta = args_module.SampleMeta(model_mode=ModelMode.WAM, vision_mode=VisionMode.VIDEO, condition_vision_mode=None)
+    overrides._build_interactive_data(model_config=model, sample_meta=meta)
+    assert overrides.camera_pose_convention == expected
+    if len(prefix) > 1:
+        overrides.camera_action_normalization = "scale"
+        with pytest.raises(ValueError, match="global_asinh"):
+            overrides._build_interactive_data(model_config=model, sample_meta=meta)
+
+
 def test_unset_camera_overrides_fall_back_to_the_same_values(tmp_path: Path) -> None:
     """The Overrides fallback must agree with the Args default.
 

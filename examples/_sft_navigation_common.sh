@@ -7,14 +7,15 @@ set -euo pipefail
 nav_variant=$1
 shift
 case "$nav_variant" in
-    edge) model_name=Cosmos3-Edge; default_hf_offline=1 ;;
-    nano) model_name=Cosmos3-Nano; default_hf_offline=0 ;;
+    edge) model_name=Cosmos3-Edge; default_hf_offline=1; default_gpus=4 ;;
+    nano) model_name=Cosmos3-Nano; default_hf_offline=0; default_gpus=4 ;;
+    nano_wam) model_name=Cosmos3-Nano; default_hf_offline=0; default_gpus=8 ;;
     *) printf 'Unsupported navigation model: %s\n' "$nav_variant" >&2; exit 1 ;;
 esac
 
 usage() {
     local modes="[--dry-run]"
-    if [[ $nav_variant == nano ]]; then
+    if [[ $model_name == Cosmos3-Nano ]]; then
         modes="[--dry-run | --prepare-checkpoint]"
     fi
     cat <<HELP
@@ -24,18 +25,18 @@ Launch $model_name navigation SFT on one node using an indexed 10 FPS dataset.
 Set any of these environment variables before the command.
 
   DATASET_PATH       Dataset with train/coverage.json, JSONL and .idx.
-                     Defaults to the full index under outputs/navigation_coverage.
-  NPROC_PER_NODE     GPUs on this node (default 4).
+                     WAM uses outputs/navigation_trajectory_history5_future24. Vision uses outputs/navigation_coverage.
+  NPROC_PER_NODE     GPUs on this node (default $default_gpus).
   NAV_MICROBATCH     Video windows per GPU per pass (from the model's TOML).
   NAV_GRAD_ACCUM     Passes per optimizer update (default 8).
   NAV_EPOCHS         Full dataset passes (default 1).
   NAV_WARMUP_STEPS   Warmup updates (default 50, capped for short runs).
   NAV_WORKERS        Video-loading workers per GPU (default 1).
   NAV_RESOLUTION     Set to native to keep each video's original pixels and field of view.
-                     Set to 256 for the standard resized, center-cropped inputs (recipe default).
+                     Set to 256 for resized, center-cropped inputs. WAM defaults to native.
   NAV_MAX_TOKENS     Packing limit per GPU (default 45056).
   NAV_AC_MODE        Activation checkpointing mode (full, selective or none).
-  NAV_LR             Peak learning rate (default 1e-4).
+  NAV_LR             Peak learning rate (from the recipe TOML).
   NAV_SEED           Training seed (default 42).
   NAV_SAVE_EVERY     Checkpoint cadence in updates (from the model's TOML).
   NAV_WANDB_MODE     W&B mode (default online, or offline / disabled).
@@ -57,7 +58,17 @@ Examples
   NAV_MICROBATCH=2 NAV_GRAD_ACCUM=4 NAV_WORKERS=2 bash examples/launch_sft_navi_${nav_variant}.sh
   bash examples/launch_sft_navi_${nav_variant}.sh -- trainer.callbacks.device_monitor.every_n=10
 HELP
-    if [[ $nav_variant == nano ]]; then
+    if [[ $nav_variant == nano_wam ]]; then
+        cat <<'WAM_HELP'
+
+Prepare the paired dataset from the full recording manifest and the original camera poses:
+  .venv/bin/python -m data_preparation.prepare_navigation_trajectories
+WAM observes five consecutive RGB frames and the instruction, then predicts 24 future frames and camera poses at 10 FPS.
+WAM includes the pretrained Nano action head. The base converts to ../cosmos_assets/checkpoints/Cosmos3-Nano-wam-dcp.
+With BASE_CHECKPOINT_PATH set to a video-only DCP, the launcher combines its backbone with the pretrained head.
+WAM_HELP
+    fi
+    if [[ $model_name == Cosmos3-Nano ]]; then
         cat <<'NANO_HELP'
 
 For Nano, the launcher accepts the default cache from hf download nvidia/Cosmos3-Nano.
@@ -81,7 +92,7 @@ while (( $# )); do
         -h|--help) usage; exit 0 ;;
         --dry-run|--dryrun) dry_run=true; shift ;;
         --prepare-checkpoint)
-            [[ $nav_variant == nano ]] || die '--prepare-checkpoint is available for the Nano launcher.'
+            [[ $model_name == Cosmos3-Nano ]] || die '--prepare-checkpoint is available for the Nano launcher.'
             prepare_checkpoint=true
             shift ;;
         --) shift; break ;;
@@ -136,6 +147,10 @@ default_dataset=$repo_root/outputs/navigation_coverage
 if [[ $nav_variant == edge && -s $repo_root/outputs/navigation_coverage.aivv3gS8/train/coverage.json ]]; then
     default_dataset=$repo_root/outputs/navigation_coverage.aivv3gS8
 fi
+if [[ $nav_variant == nano_wam ]]; then
+    default_dataset=$repo_root/outputs/navigation_trajectory_history5_future24
+    toml=examples/toml/sft_config/navigation_wam_nano.toml
+fi
 export DATASET_PATH="${DATASET_PATH:-${NAV_COVERAGE_DIR:-$default_dataset}}"
 requested_checkpoint=${BASE_CHECKPOINT_PATH:-}
 export BASE_CHECKPOINT_PATH="${requested_checkpoint:-$assets_root/checkpoints/$model_name}"
@@ -153,16 +168,15 @@ export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
 
 nano_snapshot=
 tokenizer_path=
-if [[ $nav_variant == nano ]]; then
+video_backbone=
+if [[ $model_name == Cosmos3-Nano ]]; then
     checkpoint_input=${BASE_CHECKPOINT_PATH%/}
     [[ ${checkpoint_input##*/} != Cosmos3-Edge ]] ||
         die 'BASE_CHECKPOINT_PATH points to Edge. Unset it to use the Nano default, or set it to your Nano checkpoint.'
-    if [[ ! -s $checkpoint_input/model/.metadata ]]; then
-        converted_checkpoint="${checkpoint_input}-dcp"
-        if [[ -s $checkpoint_input/model_index.json ]]; then
-            nano_snapshot=$checkpoint_input
-        elif [[ -z $requested_checkpoint ]]; then
-            nano_snapshot=$("$python_bin" - <<'PY'
+    if [[ -s $checkpoint_input/model_index.json ]]; then
+        nano_snapshot=$checkpoint_input
+    elif [[ -z $requested_checkpoint || $nav_variant == nano_wam || -z ${NAV_TOKENIZER_PATH:-} ]]; then
+        nano_snapshot=$("$python_bin" - <<'PY'
 from pathlib import Path
 
 from huggingface_hub import try_to_load_from_cache
@@ -172,9 +186,32 @@ if isinstance(marker, str):
     print(Path(marker).parent)
 PY
 )
+    fi
+    if [[ $nav_variant == nano_wam && -s $checkpoint_input/model/.metadata ]]; then
+        head=$("$python_bin" - "$checkpoint_input/model" <<'PY'
+import sys
+from torch.distributed.checkpoint import FileSystemReader
+
+keys = FileSystemReader(sys.argv[1]).read_metadata().state_dict_metadata
+head = {f"net.{layer}.{part}.weight" for layer in ("action2llm", "llm2action") for part in ("fc", "bias")}
+head.add("net.action_modality_embed")
+found = head.intersection(keys)
+if found and found != head:
+    raise SystemExit(f"Incomplete Nano action head in {sys.argv[1]}. Missing {sorted(head - found)}")
+print("action" if found else "video")
+PY
+)
+        if [[ $head == video ]]; then
+            video_backbone=$checkpoint_input
+            export BASE_CHECKPOINT_PATH="${checkpoint_input}-wam-dcp"
         fi
-        if [[ -n $nano_snapshot || -s $converted_checkpoint/model/.metadata ]]; then
+    elif [[ ! -s $checkpoint_input/model/.metadata ]]; then
+        converted_checkpoint="${checkpoint_input}-dcp"
+        [[ $nav_variant != nano_wam ]] || converted_checkpoint="${checkpoint_input}-wam-dcp"
+        if [[ -s $converted_checkpoint/model/.metadata || -s $checkpoint_input/model_index.json || -z $requested_checkpoint ]]; then
             export BASE_CHECKPOINT_PATH="$converted_checkpoint"
+        else
+            die "No checkpoint at $checkpoint_input. Set BASE_CHECKPOINT_PATH to a Nano HF snapshot or a DCP containing model/.metadata."
         fi
     fi
     tokenizer_path=${NAV_TOKENIZER_PATH:-}
@@ -204,12 +241,23 @@ prepare_nano_dcp() (
     [[ ! -e $BASE_CHECKPOINT_PATH ]] || die "DCP destination already exists without model/.metadata: $BASE_CHECKPOINT_PATH"
     staging=$(mktemp -d "$BASE_CHECKPOINT_PATH.tmp.XXXXXXXX")
     trap 'rm -rf -- "$staging"' EXIT
+    local action_gen=false
+    local -a conversion_args=()
+    if [[ $nav_variant == nano_wam ]]; then
+        action_gen=true
+        conversion_args=(--require-pretrained-action-head)
+        if [[ -n $video_backbone ]]; then
+            conversion_args+=(--video-backbone-dcp "$video_backbone")
+            printf 'Using video backbone weights from %s and pretrained action weights from %s\n' "$video_backbone" "$nano_snapshot"
+        fi
+    fi
     printf 'Converting Nano snapshot %s to DCP %s\n' "$nano_snapshot" "$BASE_CHECKPOINT_PATH"
     "$python_bin" -m cosmos_framework.scripts.convert_model_to_dcp \
         --checkpoint-path "$nano_snapshot" \
         --config-file cosmos_framework/inference/configs/model/Cosmos3-Nano.yaml -o "$staging" \
+        "${conversion_args[@]}" \
         --experiment-overrides \
-        model.config.action_gen=false \
+        "model.config.action_gen=$action_gen" \
         model.config.sound_gen=false \
         model.config.vlm_config.model_instance.config.include_visual=false \
         'model.config.vlm_config.tokenizer.repository=null' \
@@ -227,6 +275,9 @@ if $prepare_checkpoint; then
     exit 0
 fi
 
+if [[ $nav_variant == nano_wam && ! -s $DATASET_PATH/train/camera_trajectory.f32 ]]; then
+    die "Missing $DATASET_PATH/train/camera_trajectory.f32. Prepare the dataset with python -m data_preparation.prepare_navigation_trajectories and set DATASET_PATH to its output directory."
+fi
 for file in coverage.json video_dataset_file.jsonl video_dataset_file.idx; do
     [[ -s "$DATASET_PATH/train/$file" ]] ||
         die "Missing $DATASET_PATH/train/$file. Set DATASET_PATH to a prepared coverage bundle (NAVIGATION_SFT.md §7)."
@@ -245,7 +296,7 @@ if ! $dry_run; then
     done
 fi
 
-plan=$("$python_bin" - "$DATASET_PATH/train/coverage.json" "$toml" <<'PY'
+plan=$("$python_bin" - "$DATASET_PATH/train/coverage.json" "$toml" "$default_gpus" <<'PY'
 import json
 import os
 import sys
@@ -271,7 +322,7 @@ with open(sys.argv[2], "rb") as fh:
     recipe = tomllib.load(fh)
 
 trainer = recipe["trainer"]
-gpus = value("NPROC_PER_NODE", 4)
+gpus = value("NPROC_PER_NODE", sys.argv[3])
 microbatch = value("NAV_MICROBATCH", recipe["dataloader_train"]["max_samples_per_batch"])
 accum = value("NAV_GRAD_ACCUM", trainer["grad_accum_iter"])
 epochs = value("NAV_EPOCHS", trainer["num_epochs"])
@@ -284,7 +335,7 @@ PY
 )
 read -r windows gpus microbatch accum epochs global_batch steps updates warmup <<< "$plan"
 
-if [[ $nav_variant == nano ]] && ! $dry_run; then
+if [[ $model_name == Cosmos3-Nano ]] && ! $dry_run; then
     prepare_nano_dcp
 fi
 
@@ -319,7 +370,7 @@ fi
 [[ -z ${NAV_AC_MODE:-} ]]    || overrides+=("model.config.activation_checkpointing.mode=$NAV_AC_MODE")
 [[ -z ${NAV_LR:-} ]]         || overrides+=("optimizer.lr=$NAV_LR")
 [[ -z ${NAV_SAVE_EVERY:-} ]] || overrides+=("checkpoint.save_iter=$NAV_SAVE_EVERY")
-if [[ $nav_variant == nano ]]; then
+if [[ $model_name == Cosmos3-Nano ]]; then
     monitor_every=10
     if (( updates == 1 )); then
         monitor_every=1

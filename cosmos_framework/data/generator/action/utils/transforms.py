@@ -22,7 +22,6 @@ from collections.abc import Mapping
 import torch
 import torchvision.transforms.functional as transforms_F
 
-from cosmos_framework.utils import log
 from cosmos_framework.data.generator.action.action_caption_attribute_adapter import (
     append_action_caption_semantics,
 )
@@ -42,8 +41,9 @@ from cosmos_framework.data.generator.augmentors.idle_frames_text_info import Idl
 from cosmos_framework.data.generator.augmentors.resolution_text_info import ResolutionTextInfo
 from cosmos_framework.data.generator.augmentors.text_tokenizer import TextTokenizerTransform
 from cosmos_framework.data.generator.multiview.caption_format import format_separate_view_captions
-from cosmos_framework.data.generator.utils import VIDEO_RES_SIZE_INFO
 from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.data.generator.utils import VIDEO_RES_SIZE_INFO
+from cosmos_framework.utils import log
 from cosmos_framework.utils.generator.data_utils import get_vision_data_resolution
 
 ACTION_MODE_DESCRIPTIONS: dict[str, str] = {
@@ -290,6 +290,7 @@ def build_sequence_plan_from_mode(
     has_text: bool = True,
     video_temporal_downsample: int = 4,
     num_history_actions: int = 0,
+    num_observed_video_frames: int = 1,
 ) -> SequencePlan:
     """Build a SequencePlan based on the training mode.
 
@@ -300,7 +301,7 @@ def build_sequence_plan_from_mode(
         mode: Training mode. One of:
             - "forward_dynamics": Predict video given first frame and all actions
             - "inverse_dynamics": Predict actions given all video frames
-            - "wam": Jointly denoise video and actions given the first frame
+            - "wam": Jointly denoise future video and actions given an observed RGB prefix
             - "policy": Predict actions given the first frame
         video_length: Number of video frames (including the conditioning frame).
         action_length: Number of action steps (typically video_length - 1).
@@ -308,6 +309,8 @@ def build_sequence_plan_from_mode(
         video_temporal_downsample: Temporal downsampling factor of the video
             tokenizer. Used to compute condition frame indexes for inverse
             dynamics mode. Defaults to 4.
+        num_observed_video_frames: Real RGB frames provided to WAM. A multi-frame
+            prefix ends at a causal VAE boundary and has one action per future frame.
 
     Returns:
         SequencePlan instance with appropriate settings.
@@ -331,6 +334,28 @@ def build_sequence_plan_from_mode(
     valid_modes = ["forward_dynamics", "inverse_dynamics", "wam", "policy"]
     if mode not in valid_modes:
         raise ValueError(f"Invalid mode: {mode!r}. Must be one of {valid_modes}")
+
+    if num_observed_video_frames != 1:
+        if (
+            mode != "wam"
+            or not 1 < num_observed_video_frames < video_length
+            or video_temporal_downsample < 1
+            or (num_observed_video_frames - 1) % video_temporal_downsample
+            or (video_length - 1) % video_temporal_downsample
+            or num_history_actions != 0
+            or action_length != video_length - num_observed_video_frames
+        ):
+            raise ValueError("History-conditioned WAM requires VAE-aligned RGB and one action per future frame")
+        return SequencePlan(
+            has_text=has_text,
+            has_vision=True,
+            has_action=True,
+            condition_frame_indexes_vision=list(
+                range(1 + (num_observed_video_frames - 1) // video_temporal_downsample)
+            ),
+            condition_frame_indexes_action=[],
+            action_start_frame_offset=num_observed_video_frames,
+        )
 
     # Determine condition frame indexes based on mode
     # forward_dynamics/wam/policy: first frame is clean (conditioning)

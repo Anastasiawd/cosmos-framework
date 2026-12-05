@@ -13,6 +13,12 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
+from cosmos_framework.data.generator.action.utils.action_processing import (
+    ActionProcessor,
+    make_camera_global_asinh_normalizer,
+)
+from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.data.generator.action.utils.transforms import build_sequence_plan_from_mode
 from cosmos_framework.data.generator.joint_dataloader import PackingDataLoader, custom_collate_fn
 from cosmos_framework.data.generator.local_datasets.helper import get_aspect_ratio
 from cosmos_framework.data.generator.local_datasets.sft_dataset import SFTDataset
@@ -52,6 +58,9 @@ class IndexedNavigationWindows(Dataset):
             self.stream = self.manifest.open("rb")
         first, following = map(int, self.offsets[index : index + 2])
         row = json.loads(os.pread(self.stream.fileno(), following - first, first))
+        return self.decode_window(row)
+
+    def decode_window(self, row: dict) -> dict:
         row["aspect_ratio"] = get_aspect_ratio(row["width"], row["height"])
         (window,) = row["t2w_windows"]
         start, end, stride = window["start_frame"], window["end_frame"], window["temporal_interval"]
@@ -66,6 +75,52 @@ class IndexedNavigationWindows(Dataset):
         ):
             raise ValueError(f"{row['uuid']}: could not decode all {n} observations at 10 FPS in [{start}, {end}]")
         return sample
+
+
+class IndexedNavigationTrajectoryWindows(IndexedNavigationWindows):
+    """Attach the future camera poses aligned with this RGB window."""
+
+    def __init__(self, manifest: Path, decoder: SFTDataset, max_action_dim: int, history_frames: int = 1):
+        super().__init__(manifest, decoder)
+        report = json.loads((manifest.parent / "coverage.json").read_bytes())
+        self.history_frames = history_frames
+        if report.get("history_frames", 1) != history_frames or (
+            history_frames == 5
+            and (report.get("future_frames") != 24 or report.get("trajectory_rows") != 24 * len(self))
+        ):
+            raise ValueError(
+                f"{manifest.parent}: incompatible trajectory bundle for {history_frames} observed frames. "
+                "Build the 5+24 index with python -m data_preparation.prepare_navigation_trajectories."
+            )
+        self.pose_path = manifest.parent / "camera_trajectory.f32"
+        self.pose_bytes = 9 * np.dtype("<f4").itemsize
+        if max_action_dim < 9 or report.get("trajectory_rows", 0) < 1:
+            raise ValueError("Joint navigation SFT requires a prepared 9D camera trajectory bundle")
+        if self.pose_path.stat().st_size != report["trajectory_rows"] * self.pose_bytes:
+            raise ValueError(f"Trajectory row count disagrees with {self.pose_path}")
+        self.pose_stream = None
+        self.action_processor = ActionProcessor(max_action_dim)
+        self.action_normalizer = make_camera_global_asinh_normalizer(pose_convention="backward_anchored")
+
+    def __getstate__(self):
+        return {**super().__getstate__(), "pose_stream": None}
+
+    def decode_window(self, row: dict) -> dict:
+        sample = super().decode_window(row)
+        if self.pose_stream is None:
+            self.pose_stream = self.pose_path.open("rb")
+        n = sample["num_frames"] - self.history_frames
+        if self.history_frames == 5 and n != 24:
+            raise ValueError(f"{row['uuid']}: expected 5 observed frames and 24 future frames")
+        raw = os.pread(self.pose_stream.fileno(), n * self.pose_bytes, row["trajectory_start"] * self.pose_bytes)
+        if len(raw) != n * self.pose_bytes:
+            raise ValueError(f"{row['uuid']}: incomplete trajectory for {n} future frames")
+        action = torch.from_numpy(np.frombuffer(raw, dtype="<f4").reshape(n, 9).copy())
+        sample["sequence_plan"] = build_sequence_plan_from_mode(
+            "wam", video_length=sample["num_frames"], action_length=n, num_observed_video_frames=self.history_frames
+        )
+        sample["domain_id"] = torch.tensor(get_domain_id("camera_pose"))
+        return self.action_processor.preprocess_action(sample, action, action_normalizer=self.action_normalizer)
 
 
 class NavigationWindowSampler(Sampler[int]):
@@ -120,12 +175,16 @@ class NavigationCoverageLoader:
         max_samples_per_batch: int = 1,
         num_workers: int = 1,
         preserve_source_resolution: bool = False,
+        trajectory_action_dim: int | None = None,
     ):
         if max_samples_per_batch < 1 or not 0 <= i2v_probability <= 1:
             raise ValueError("Coverage requires a positive microbatch size and an I2V probability in [0, 1]")
+        if trajectory_action_dim is not None and i2v_probability not in (0, 1):
+            raise ValueError("Paired WAM targets require a fixed observation prefix: i2v_probability=0 (5) or 1 (1)")
+        history_wam = trajectory_action_dim is not None and i2v_probability == 0
         decoder = SFTDataset(
             metadata=[],
-            num_video_frames=25,
+            num_video_frames=29 if history_wam else 25,
             resolution="256",
             preserve_source_resolution=preserve_source_resolution,
             s3_credentials={},
@@ -135,9 +194,16 @@ class NavigationCoverageLoader:
             max_caption_tokens=2048,
             conditioning_fps=-1,
             cfg_dropout_rate=0.0,
-            conditioning_config={1: i2v_probability, 2: 1 - i2v_probability},
+            conditioning_config=None
+            if trajectory_action_dim is not None
+            else {1: i2v_probability, 2: 1 - i2v_probability},
         )
-        self.dataset = IndexedNavigationWindows(Path(manifest), decoder)
+        if trajectory_action_dim is None:
+            self.dataset = IndexedNavigationWindows(Path(manifest), decoder)
+        else:
+            self.dataset = IndexedNavigationTrajectoryWindows(
+                Path(manifest), decoder, trajectory_action_dim, history_frames=5 if history_wam else 1
+            )
         self.sampler = NavigationWindowSampler(
             len(self.dataset),
             distributed.get_rank(),

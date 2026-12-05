@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+# Five observed RGB frames followed by 24 jointly supervised video frames and camera poses.
+# The launcher computes the optimizer schedule from the prepared index and the global batch.
+[job]
+task = "vfm"
+experiment = "navigation_wam_nano"
+project = "cosmos3"
+group = "navigation_wam"
+name = "navigation_wam_nano"
+wandb_mode = "online"
+
+[dataloader_train]
+i2v_probability = 0.0
+preserve_source_resolution = true
+max_samples_per_batch = 2
+max_sequence_length = 45056
+
+[model.parallelism]
+data_parallel_shard_degree = -1
+data_parallel_replicate_degree = 1
+context_parallel_shard_degree = 1
+
+[model.activation_checkpointing]
+mode = "full"
+
+[model.tokenizer]
+vae_path = "${oc.env:WAN_VAE_PATH}"
+
+[optimizer]
+lr = 2e-5
+eps = 1e-8
+
+[scheduler]
+cycle_lengths = [11887]
+warm_up_steps = [500]
+
+[trainer]
+num_epochs = 1
+steps_per_epoch = 11887
+max_iter = 11887
+grad_accum_iter = 8
+logging_iter = 1
+
+[checkpoint]
+load_path = "${oc.env:BASE_CHECKPOINT_PATH}"
+save_iter = 5000

@@ -604,7 +604,8 @@ class VisionDataOverrides(OverridesBase, _VisionDataBase):
     vision_path: ResolvedFilePathOrUrl | None = None
     """Path or URL to conditioning image/video."""
     condition_frame_indexes_vision: Training[list[int] | None] = None
-    """Latent frame indices to condition on. Defaults to [0] for image, [0, 1] for video."""
+    """Observed latent indices. Defaults to [0] for images and WAM, or [0, 1] for other video conditioning.
+    Set [0, 1] in navigation WAM to supply five consecutive RGB observations."""
     condition_video_keep: Training[Literal["first", "last"] | None] = None
     """Whether to take the first or last ``max_frames`` of the conditioning
     video when it is longer than needed. Defaults to ``"first"``. No effect
@@ -713,7 +714,9 @@ class VisionDataOverrides(OverridesBase, _VisionDataBase):
             return
 
         if self.condition_frame_indexes_vision is None:
-            if sample_meta.condition_vision_mode:
+            if sample_meta.model_mode == ModelMode.WAM:
+                self.condition_frame_indexes_vision = [0]  # Default native WAM observes a single RGB frame.
+            elif sample_meta.condition_vision_mode:
                 self.condition_frame_indexes_vision = DEFAULT_CONDITION_FRAME_INDEXES_VISION[
                     sample_meta.condition_vision_mode
                 ]
@@ -877,7 +880,11 @@ class InteractiveDataOverrides(OverridesBase):
     Defaults to ``backward_framewise``."""
 
     def _build_interactive_data(self, model_config: "OmniMoTModelConfig", sample_meta: SampleMeta) -> None:
-        del sample_meta
+        history_camera = (
+            (getattr(self, "domain_name", "") or "").strip().lower() == "camera_pose"
+            and sample_meta.model_mode == ModelMode.WAM
+            and len(getattr(self, "condition_frame_indexes_vision", None) or []) > 1
+        )
 
         # A causal checkpoint drives autoregressive generation unless the caller
         # said otherwise, which is what lets a distilled Self-Forcing artifact run
@@ -893,7 +900,15 @@ class InteractiveDataOverrides(OverridesBase):
         if self.camera_action_normalization is None:
             self.camera_action_normalization = "global_asinh"
         if self.camera_pose_convention is None:
-            self.camera_pose_convention = "backward_chunk_anchored_16f"
+            self.camera_pose_convention = "backward_anchored" if history_camera else "backward_chunk_anchored_16f"
+        if history_camera and (
+            self.camera_pose_convention != "backward_anchored"
+            or self.camera_action_normalization != "global_asinh"
+            or self.camera_translation_scale != 1.0
+        ):
+            raise ValueError(
+                "Navigation history WAM predicts backward_anchored camera poses with unit-scale global_asinh"
+            )
 
         if self.camera_trajectory is None:
             return
